@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpecWAM 论文解读：机器人动作chunk的草稿-修正解码，一小时训完</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+math{overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">世界动作模型</span><span class="tag">机器人控制</span><span class="tag">扩散加速</span><span class="tag">LoRA</span>
+<h1>SpecWAM：机器人动作 chunk 的草稿-修正解码，一小时训完</h1>
+<p class="meta">SpecWAM: Unlocking Real-Time World Action Models in One GPU-Hour with Draft-and-Correct Decoding<br>（作者名单见原文） · <a href="https://arxiv.org/abs/2612.05210" target="_blank" rel="noopener">arXiv:2612.05210</a> v1 2026-12</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>世界动作模型（WAM）的视频骨干缓存特征后，动作专家还要串行跑十步去噪，占掉约四分之三推理时间。现有投机方案把「用草稿」和「用教师」当二选一：接受时教师的调用被浪费、拒绝时草稿被整个扔掉。SpecWAM 改成<strong>草稿-修正</strong>：每个执行的 chunk 都由草稿和恰好一次教师调用共同产出——低噪声副本修正被接受的草稿，高噪声副本重画被拒绝的草稿，一次 batch 调用全搞定。只训 3.3M LoRA 参数、不到一个 GPU 小时，成功率追平十步教师，执行引擎加持下最高快 23.7×。</div>
+
+
+<section>
+<h2>1. 问题：投机解码用在动作 chunk 上，两头浪费</h2>
+<p>WAM（FastWAM/FasterWAM 这类）用视频扩散骨干 + 流匹配动作专家生成机器人动作 chunk，十步串行去噪占 231/306 ms。直接减步不行：FastWAM 从十步减到一步，RoboTwin 2.0 成功率从 91.3% 掉到 69.4%。于是想到投机解码：便宜草稿提 chunk，教师验证。</p>
+<p>但把文本投机解码的「接受/拒绝」逻辑原样搬过来，有两个结构性浪费：<strong>接受时</strong>，教师调用只用来「盖章」，它明明算出了教师会把草稿往哪挪，这部分修正信息被扔掉，草稿的每个误差都被原样执行；<strong>拒绝时</strong>，草稿整个作废，教师从纯噪声重跑十步，好像草稿从没存在过。FLASH 式方案实测只有 72.40% 成功率（2.70 次调用），远低于教师的 91.30%。</p>
+</section>
+
+<section>
+<h2>2. 方法：每个 chunk 都由草稿 + 一次教师调用共同产出</h2>
+<h3>2.1 缓存感知草稿学生</h3>
+<p>草稿学生就是教师最后条件层 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>c</mi><mi>L</mi></msub></mrow><annotation encoding="application/x-tex">c_L</annotation></semantics></math> 的那个 DiT block，加 LoRA 适配，直接读该层的键值缓存、一遍前向吐出整个 chunk。初始化自教师同层 block——这一层本来就训练过关注这些键值。可训练参数只有 3.3M。</p>
+<h3>2.2 批内检查-重画（check-and-redraw）</h3>
+<p>把草稿加噪到两个水平（低噪 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>σ</mi><mtext>chk</mtext></msub><mo>=</mo><mn>0.2</mn></mrow><annotation encoding="application/x-tex">\sigma_{\text{chk}}=0.2</annotation></semantics></math> 检查、高噪 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>σ</mi><mi>r</mi></msub><mo>=</mo><mn>0.8</mn></mrow><annotation encoding="application/x-tex">\sigma_r=0.8</annotation></semantics></math> 重画），一次 batch-2 教师调用各走一步 Euler 到 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>σ</mi><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\sigma=0</annotation></semantics></math>：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msup><mover accent="true"><mi mathvariant="bold-italic">A</mi><mo>^</mo></mover><mi>σ</mi></msup><mo>=</mo><mo stretchy="false">(</mo><mn>1</mn><mo>−</mo><mi>σ</mi><mo stretchy="false">)</mo><mover accent="true"><mi mathvariant="bold-italic">A</mi><mo>^</mo></mover><mo>+</mo><mi>σ</mi><mi mathvariant="bold-italic">E</mi></mrow><annotation encoding="application/x-tex">\hat{\bm A}^{\sigma}=(1-\sigma)\hat{\bm A}+\sigma\bm E</annotation></semantics></math></div>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi mathvariant="normal">Ψ</mi><mo stretchy="false">(</mo><mi mathvariant="bold-italic">X</mi><mo separator="true">;</mo><mi>σ</mi><mo stretchy="false">)</mo><mo>=</mo><mi mathvariant="bold-italic">X</mi><mo>−</mo><mi>σ</mi><mi>f</mi><mo stretchy="false">(</mo><mi mathvariant="bold-italic">X</mi><mo separator="true">,</mo><mi>σ</mi><mo separator="true">;</mo><mi mathvariant="script">M</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">\Psi(\bm X;\sigma)=\bm X-\sigma f(\bm X,\sigma;\mathcal M)</annotation></semantics></math></div>
+<p>检查分取自接受分支本身：教师从轻噪草稿走一步的输出与原草稿的距离就是分数 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi></mrow><annotation encoding="application/x-tex">s</annotation></semantics></math>。<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>≤</mo><mi>τ</mi></mrow><annotation encoding="application/x-tex">s\le\tau</annotation></semantics></math> 时接受，但<strong>执行的是教师修正后的版本</strong>而不是原始草稿；<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>s</mi><mo>&gt;</mo><mi>τ</mi></mrow><annotation encoding="application/x-tex">s&gt;\tau</annotation></semantics></math> 时拒绝，<strong>执行的是教师从草稿高噪副本重画的版本</strong>而不是从纯噪声重来。阈值取校准分数的 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>τ</mi><mn>75</mn></msub></mrow><annotation encoding="application/x-tex">\tau_{75}</annotation></semantics></math> 分位。无论接受拒绝，每个请求恰好一次教师调用——延迟没有拒绝长尾，阈值只决定重画比例、不决定调用次数。</p>
+<h3>2.3 位不变执行引擎（BIE）</h3>
+<p>去掉宿主侧开销、逐位复现参考输出，端到端最高比官方教师快 23.7×。</p>
+</section>
+
+<section>
+<h2>3. 实验：追平教师，训练成本降两个数量级</h2>
+<p>两个 WAM（FasterWAM/FastWAM）× 两个基准（RoboTwin 2.0 一万集、LIBERO 两千集）+ LIBERO-Plus 零样本。成功率全部追平或超过十步教师：FasterWAM 上 93.18% vs 教师 92.93%；FastWAM 上 91.24% vs 91.30%；随机化域两个教师都反超；LIBERO 上 98.6%/97.1%，LIBERO-Plus 零样本 51.42% vs 教师 50.49%。对比同教师的一步学生（RealtimeWAM 96M 参数、1Step-WAM 13.4M），SpecWAM 以 3.3M 参数、最多 0.53 GPU 时（比它们少 180× 以上）达到同等成功率。</p>
+<p>诊断实验把增益来源拆得很清楚：</p>
+<ul>
+<li><strong>草稿和教师缺一不可</strong>：纯草稿 52.90%，纯噪声走一步教师 69.35%；而 SpecWAM 的单步从草稿出发，比纯噪声单步高 21.89%。</li>
+<li><strong>修正是主菜</strong>：接受后不修正直接执行原始草稿，成功率掉 19.84%；拒绝后从纯噪声重画而非从草稿噪本重画，掉 3.24%。</li>
+<li><strong>分数驱动，不是比例驱动</strong>：同样 15% 重画率，随机门控只比「永远修正」高 0.04%，按分数门控高 1.35%——增益来自「挑哪些草稿重画」，不是「重画多少」。</li>
+<li><strong>单一噪声水平不够</strong>：任何固定水平全量应用最多 90.39%，双水平门控 91.24%。</li>
+</ul>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>「draft-and-correct」是对投机解码框架本身的一个小改写</strong>：把验证从「二元门」改成「修正量提取器」，接受路径白拿教师的修正信息，拒绝路径保留草稿作为重画起点。这个视角不只适用于动作模型——文本投机解码里「接受后是否执行修正 token」本来就有类似结构（Leviathan 的 correction token），但「拒绝时从草稿的噪本重画而非纯噪声重来」这一手在扩散语境下确实新鲜。做投机解码的人可以把「草稿还能贡献什么」这个问题带回去。</li>
+<li><strong>成本结构是最大卖点</strong>：3.3M 参数、0.53 GPU 时、0.63GB 训练显存（对比 RealtimeWAM 24.73GB），教师全程冻结、训练时根本不用跑教师（只读缓存）。这让「每个新教师×基准配一版草稿」的方案在工程上真正可行——对比之下很多一步蒸馏工作的训练成本已经接近重训模型。</li>
+<li><strong>严格说这不是无损投机解码</strong>：文本投机解码的卖点是输出分布与教师完全一致，SpecWAM 的「验证」是连续分数 + 分位阈值，接受路径执行的是教师单步修正而非教师完整输出，成功率「追平」是统计意义上的。对机器人任务这是合理的取舍（成功率是唯一重要指标），但读者要清楚它和文本侧 lossless 承诺的差别。</li>
+<li><strong>阈值和噪声水平是先验固定的</strong>（<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>σ</mi><mtext>chk</mtext></msub><mo>=</mo><mn>0.2</mn></mrow><annotation encoding="application/x-tex">\sigma_{\text{chk}}=0.2</annotation></semantics></math>、<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>σ</mi><mi>r</mi></msub><mo>=</mo><mn>0.8</mn></mrow><annotation encoding="application/x-tex">\sigma_r=0.8</annotation></semantics></math>、<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>τ</mi><mn>75</mn></msub></mrow><annotation encoding="application/x-tex">\tau_{75}</annotation></semantics></math>，离线扫一次），跨教师跨基准通用。简单，但也意味着没有在线自适应；分布漂移场景（LIBERO-Plus 零样本能扛住）是加分证据。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.05210v1 原文；数据引自论文表 1–5 及第 4 节诊断实验。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

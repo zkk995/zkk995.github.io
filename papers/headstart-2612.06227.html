@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HeadStart 论文解读：验证还没跑完，草稿已经备好了</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+math{overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">并行草稿</span><span class="tag">重叠调度</span><span class="tag">探针预测</span><span class="tag">训练无关草稿器</span>
+<h1>HeadStart：验证还没跑完，草稿已经备好了</h1>
+<p class="meta">HeadStart: Verifier-Guided Parallel Drafting for Speculative Decoding<br>Maheshwari, Liu, Lin · Georgia Institute of Technology · <a href="https://arxiv.org/abs/2612.06227" target="_blank" rel="noopener">arXiv:2612.06227</a> v1 2026-12-03</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>并行块草稿器（DFlash/DSpark）把起草延迟压得很低，但起草和验证仍是串行交替：验证不出结果，下一块没法起。HeadStart 的观察是<strong>验证前向跑到约五分之四深度时，中间层表示已经能预测最终验证结果</strong>——用一个 4.7M 参数的轻量探针从中间层联合预测「首个拒绝位置 + 修正 token」，让冻结的草稿器提前把各结果的续写备好，验证一结束直接复用命中的那份。不改草稿器、不改输出分布，单卡 H200 上把 AR 归一化加速比再抬 12–54 个百分点。</div>
+
+
+<section>
+<h2>1. 问题：块草稿器已经很快，但「轮间串行」还在</h2>
+<p>DFlash、DSpark 这类扩散式块草稿器一次前向填满一整块草稿，起草延迟本身已经很低。但投机解码的循环里还剩一道硬依赖：下一块草稿需要知道这一块的验证结果——接受到哪、修正 token 是什么，二者都要等验证前向跑完。作者实测在单卡上验证占整个周期的 84–87%，起草只占 12–15%，所以就算把起草完全藏进验证里，理想上限也只有 14–17% 的吞吐提升——HeadStart 的目标就是把这十几个点吃干净。</p>
+<p>已有两条路：JetSpec++ 用学习到的 foresight adapter 去<strong>预测</strong>目标模型的中间表示（参数重、还要双卡部署才好看）；DPara 微调 DSpark 骨干为每个可能的接受边界预计算 logits（动了草稿器本身，接受长度掉约 17%）。本文问的是：能不能不改草稿器、不引入重预测器，就把结果猜准？</p>
+</section>
+
+<section>
+<h2>2. 方法：Predict–Prepare–Match 三段循环</h2>
+<p>核心洞察：<strong>未跑完的验证前向已经携带了预测其最终结果的信息</strong>。在约 4/5 深度处（如 Qwen3-4B 的第 28/36 层）引出一个探针，读中间层状态做联合排序。整个循环三段：</p>
+<ul>
+<li><strong>Predict</strong>：探针在 tap 层联合预测「首个拒绝位置 + 修正 token」的 top-<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>c</mi></msub></mrow><annotation encoding="application/x-tex">K_c</annotation></semantics></math> 组合，另一个 bonus selector 为「整块全收」情形备 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>b</mi></msub></mrow><annotation encoding="application/x-tex">K_b</annotation></semantics></math> 个 bonus 锚点候选；</li>
+<li><strong>Prepare</strong>：冻结的 DFlash/DSpark 在第二条 CUDA stream 上用<strong>一次 packed 前向</strong>为全部 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>c</mi></msub><mo>+</mo><msub><mi>K</mi><mi>b</mi></msub></mrow><annotation encoding="application/x-tex">K_c+K_b</annotation></semantics></math> 个结果各备一块续写；</li>
+<li><strong>Match</strong>：验证出结果后，边界与锚点都对上的那份直接复用（hit），否则退回普通串行起草（miss）。复用的块下一轮照常过目标验证。</li>
+</ul>
+<p>每个块的一个验证结果记为：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>o</mi><mi>t</mi></msub><mo>=</mo><mo stretchy="false">(</mo><msub><mi>r</mi><mi>t</mi></msub><mo separator="true">,</mo><mtext>  </mtext><msub><mi>v</mi><mi>t</mi></msub><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">o_t=(r_t,\;v_t)</annotation></semantics></math></div>
+<p>探针打分用 rank-256 双线性头，读的是前一行（保持因果、零新增 transformer 层）：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>s</mi><mi>i</mi></msub><mo stretchy="false">(</mo><mi>v</mi><mo stretchy="false">)</mo><mo>=</mo><mfrac><mrow><mo stretchy="false">⟨</mo><mi>U</mi><mi>V</mi><msub><mi>h</mi><mi>i</mi></msub><mo separator="true">,</mo><mtext>  </mtext><mi>E</mi><mo stretchy="false">(</mo><mi>v</mi><mo stretchy="false">)</mo><mo stretchy="false">⟩</mo></mrow><msqrt><mi>d</mi></msqrt></mfrac><mo>+</mo><mi>b</mi></mrow><annotation encoding="application/x-tex">s_i(v)=\frac{\langle UVh_i,\;E(v)\rangle}{\sqrt d}+b</annotation></semantics></math></div>
+<p>接受概率和修正 token 概率分别建模，再乘成联合分数做全局 top-<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>K</mi><mi>c</mi></msub></mrow><annotation encoding="application/x-tex">K_c</annotation></semantics></math> 路由——注意这是<strong>跨位置全局分配</strong>分支预算，不是每个位置固定几个分支：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>a</mi><mi>i</mi></msub><mo>=</mo><mi>σ</mi><mo fence="true" stretchy="true" minsize="1.2em" maxsize="1.2em">(</mo><msub><mi>b</mi><mn>0</mn></msub><mo>+</mo><msub><mi>w</mi><mi>m</mi></msub><msub><mi>m</mi><mi>i</mi></msub><mo>+</mo><msubsup><mi>w</mi><mi>c</mi><mi mathvariant="normal">⊤</mi></msubsup><msub><mi>c</mi><mi>i</mi></msub><mo>+</mo><msubsup><mi>w</mi><mi>h</mi><mi mathvariant="normal">⊤</mi></msubsup><msub><mi>h</mi><mi>i</mi></msub><mo fence="true" stretchy="true" minsize="1.2em" maxsize="1.2em">)</mo></mrow><annotation encoding="application/x-tex">a_i=\sigma\bigl(b_0+w_m m_i+w_c^{\top}c_i+w_h^{\top}h_i\bigr)</annotation></semantics></math></div>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>π</mi><mi>i</mi></msub><mo>=</mo><mo stretchy="false">(</mo><mn>1</mn><mo>−</mo><msub><mi>a</mi><mi>i</mi></msub><mo stretchy="false">)</mo><munder><mo>∏</mo><mrow><mi>j</mi><mo>&lt;</mo><mi>i</mi></mrow></munder><msub><mi>a</mi><mi>j</mi></msub><mo separator="true">,</mo><mspace width="2em"/><mi>J</mi><mo stretchy="false">(</mo><mi>i</mi><mo separator="true">,</mo><mi>v</mi><mo stretchy="false">)</mo><mo>=</mo><msub><mi>π</mi><mi>i</mi></msub><mtext> </mtext><msub><mi>p</mi><mi>i</mi></msub><mo stretchy="false">(</mo><mi>v</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">\pi_i=(1-a_i)\prod_{j&lt;i}a_j,\qquad J(i,v)=\pi_i\,p_i(v)</annotation></semantics></math></div>
+<p>两个工程细节很关键。一是<strong>早上下文适配器</strong>：草稿器本来要吃验证器后段层的特征，tap 层时拿不到，就用 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi>e</mi><mo stretchy="false">)</mo></mrow></msup></mrow><annotation encoding="application/x-tex">h^{(e)}</annotation></semantics></math> 顶上并补一个低秩残差：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msup><mi>F</mi><mrow><mo stretchy="false">(</mo><mi>e</mi><mo stretchy="false">)</mo></mrow></msup><mo>=</mo><mi mathvariant="normal">Norm</mi><mo>⁡</mo><mtext> ⁣</mtext><mo fence="true" stretchy="true" minsize="1.8em" maxsize="1.8em">(</mo><munderover><mo>∑</mo><mrow><mi>k</mi><mo>=</mo><mn>1</mn></mrow><mi>m</mi></munderover><msub><mi>W</mi><mi>k</mi></msub><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><msub><mi mathvariant="normal">ℓ</mi><mi>k</mi></msub><mo stretchy="false">)</mo></mrow></msup><mo>+</mo><msub><mi>W</mi><mtext>late</mtext></msub><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi>e</mi><mo stretchy="false">)</mo></mrow></msup><mo>+</mo><msub><mi>U</mi><mi>a</mi></msub><msub><mi>V</mi><mi>a</mi></msub><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi>e</mi><mo stretchy="false">)</mo></mrow></msup><mo fence="true" stretchy="true" minsize="1.8em" maxsize="1.8em">)</mo></mrow><annotation encoding="application/x-tex">F^{(e)}=\operatorname{Norm}\!\Bigl(\sum_{k=1}^{m}W_k h^{(\ell_k)}+W_{\text{late}}h^{(e)}+U_aV_a h^{(e)}\Bigr)</annotation></semantics></math></div>
+<p>二是 tap 层的选择是<strong>资源感知</strong>的：tap 越晚表示越好但重叠越少，实测 H28/H29 处草稿可完全藏进验证，共享 GPU 的争用让验证前向平均只慢 4.6%。</p>
+<div class="warn">正确性契约：所有复用的提案仍走标准目标验证，只做贪心解码下逐 token 等价——预测只决定「备哪几份」，绝不决定「提交哪个 token」。bonus selector 也只训 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>U</mi><mi>b</mi></msub><mo separator="true">,</mo><msub><mi>V</mi><mi>b</mi></msub></mrow><annotation encoding="application/x-tex">U_b,V_b</annotation></semantics></math> 两个低秩矩阵，复用 RMSNorm 和词表头。</div>
+</section>
+
+<section>
+<h2>3. 实验：单卡白拿十几个点，输出逐 token 一致</h2>
+<p>Qwen3-4B/8B/14B 三个目标 × DFlash/DSpark 两个草稿器 × 七个基准（GSM8K、HumanEval、MATH-500、AIME25、MBPP、LiveCodeBench、MT-Bench），单卡 H200、batch 1、贪心解码，输出与串行完全一致。探针覆盖率：真实修正结果落进 top-8 候选的比例在多数基准上 80–89%，MT-Bench 掉到 60–65%（探针只用数学和代码数据训练，域外明显掉）。</p>
+<p>端到端：相对配对串行草稿器提速 1.03–1.11×，AR 归一化增益 12–54 pp；最高档 54 pp 出现在 4B+B16 的 MATH-500。固定 8+4 预算下平均接受长度只降 1.7%。</p>
+<p>更有说服力的是把 HeadStart 装进 JetSpec++ 自己的 serving 引擎（Qwen3-8B、单卡 H100）：JetSpec++ 2.50–2.86×，HeadStart 3.61–4.19×，即 <strong>1.43–1.51× 于 JetSpec++</strong>——而 JetSpec++ 的完整配置要双卡才到 5.30×。</p>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>把「预测目标表示」降级成「读目标表示」是本文最聪明的一步</strong>：JetSpec++ 训 adapter 去 forecast 目标 hidden states，HeadStart 直接在跑着的前向中间层上插管子。探针只有 4.7M 参数（0.21% 于草稿 checkpoint），草稿器完全冻结，DFlash/DSpark 即插即用。代价是预测窗口被锁死在 tap 层——中间层信息量有上限，MT-Bench 的 60% 覆盖率说明域外泛化是软肋。</li>
+<li><strong>天花板明确、但吃相干净</strong>：起草只占周期 12–15%，本文诚实地把上限算在明面上，实际拿到 1.03–1.11×。这个量级单独看不大，但它不与任何草稿器改进冲突——块草稿器越快（起草占比越低），本文的空间反而越小；块草稿器越慢，它赚得越多。作为「免费叠加层」定位准确。</li>
+<li><strong>单卡叙事是真实的差异化</strong>：Saguaro 的报告配置是草稿器独占一张 H100、目标四张；JetSpec++ 最优也要双卡。HeadStart 全程单卡还赢 1.43×，对部署成本的考量比很多同类工作诚实。</li>
+<li><strong>局限</strong>：只在贪心解码下验证了输出等价，采样温度下的表现论文没碰；探针训练需要带验证器标注的轨迹数据，换目标模型要重训探针（好在训练很轻）；MT-Bench 的域外掉分提示实际部署要留意探针的训练分布覆盖。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.06227v1（2026-12-03）原文；数据引自论文表 1–5 及附录 D、G。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

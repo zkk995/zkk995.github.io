@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spancast 论文解读：给代码写一个非 Transformer 的原生草稿器</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+math{overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">代码草稿器</span><span class="tag">非Transformer架构</span><span class="tag">线性递归</span><span class="tag">零样本迁移</span>
+<h1>Spancast：给代码写一个非 Transformer 的原生草稿器</h1>
+<p class="meta">Native Draft Architectures for Speculative Decoding in the Coding Era<br>（作者名单见原文） · <a href="https://arxiv.org/abs/2612.05048" target="_blank" rel="noopener">arXiv:2612.05048</a> v1 2026-12</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>代码草稿和自然语言不一样：大量可预测的语法、反复出现的标识符，中间夹着偶尔的分支点。现有草稿器要么是「为单步文本预测设计的无状态 Transformer 块」，要么是只做精确子串复制的检索。Spancast 为代码原生设计了一个非 Transformer 草稿架构：分组状态通道做带状态递归、零值键注意力让新 token 干净地跳过前缀、掩码并行树解码用常数深度搭验证树。98.6M 参数，在 18 个基准 × 17 个目标模型上接受长度全面超过学习和检索基线，且对未见过的目标模型零样本迁移。</div>
+
+
+<section>
+<h2>1. 问题：草稿器架构和代码任务的结构错配</h2>
+<p>现有学习型草稿器有两个架构层面的别扭。其一，独立草稿器（Qwen3-0.6B 这类）是无状态的 Transformer 块，为「单步 next-token 预测」设计；而代码生成里大量内容是前缀的逐字复制——编辑任务、重复标识符、样板语法——跨 token 的连续状态跟踪恰好是 Transformer 缺的。其二，检索类方法（Prompt Lookup、REST、SuffixTree）能精确复制前缀，但只在精确子串命中时有效，遇到低复用、高熵的开放生成段就断崖下跌。</p>
+<p>一个反直觉的实验事实支撑了「架构要重做」的主张：在 100M 参数对齐预算下，Mamba-2 和 RWKV-7 的单步 prefix NLL 比 Spancast 更低（1.28 vs 1.30），但 Spancast 的期望接受链最长（7.04）——<strong>next-token 困惑度好不等于并行跨度草稿好</strong>。纯递归骨干把前缀历史压进固定大小状态，长编辑上丢掉精确 token 对齐；无状态 Transformer 则没有连续的局部状态跟踪。两头都不对，所以要新架构。</p>
+</section>
+
+<section>
+<h2>2. 方法：两个新组件 + 常数深度树解码</h2>
+<h3>2.1 Grouped State Channel（GSC）：单位范数状态、自由尺度输出</h3>
+<p>线性递归的老矛盾：不约束状态范数，长序列上会指数漂移；直接归一化输出，又会压掉选择性通道的幅度。GSC 把状态宽 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>d</mi><mi>s</mi></msub><mo>=</mo><mi>G</mi><mo>⋅</mo><msub><mi>d</mi><mi>g</mi></msub></mrow><annotation encoding="application/x-tex">d_s=G\cdot d_g</annotation></semantics></math> 分成 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>G</mi></mrow><annotation encoding="application/x-tex">G</annotation></semantics></math> 组，把「球面状态更新」和「门控输出」解耦——状态强制单位 RMS 范数，门控残差输出自由伸缩：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msubsup><mi mathvariant="bold">s</mi><mi>t</mi><mrow><mo stretchy="false">(</mo><mi>g</mi><mo stretchy="false">)</mo></mrow></msubsup><mo>=</mo><msub><mrow><mi mathvariant="normal">R</mi><mi mathvariant="normal">M</mi><mi mathvariant="normal">S</mi><mi mathvariant="normal">N</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">m</mi></mrow><mn>0</mn></msub><mo fence="true" stretchy="true" minsize="1.2em" maxsize="1.2em">(</mo><msubsup><mi mathvariant="bold">v</mi><mrow><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">t</mi></mrow><mo separator="true">,</mo><mi>t</mi></mrow><mrow><mo stretchy="false">(</mo><mi>g</mi><mo stretchy="false">)</mo></mrow></msubsup><mo>+</mo><msub><mi>κ</mi><mi>s</mi></msub><mi>tanh</mi><mo>⁡</mo><mo stretchy="false">(</mo><msubsup><mi mathvariant="bold">u</mi><mrow><mn>1</mn><mo separator="true">,</mo><mi>t</mi></mrow><mrow><mo stretchy="false">(</mo><mi>g</mi><mo stretchy="false">)</mo></mrow></msubsup><mo stretchy="false">)</mo><mo>⊙</mo><msubsup><mi mathvariant="bold">u</mi><mrow><mn>2</mn><mo separator="true">,</mo><mi>t</mi></mrow><mrow><mo stretchy="false">(</mo><mi>g</mi><mo stretchy="false">)</mo></mrow></msubsup><mo fence="true" stretchy="true" minsize="1.2em" maxsize="1.2em">)</mo><mo separator="true">,</mo><mspace width="2em"/><mi mathvariant="normal">∥</mi><msubsup><mi mathvariant="bold">s</mi><mi>t</mi><mrow><mo stretchy="false">(</mo><mi>g</mi><mo stretchy="false">)</mo></mrow></msubsup><msub><mi mathvariant="normal">∥</mi><mrow><mi mathvariant="normal">R</mi><mi mathvariant="normal">M</mi><mi mathvariant="normal">S</mi></mrow></msub><mo>≤</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\mathbf s_t^{(g)}=\mathrm{RMSNorm}_0\bigl(\mathbf v_{\mathrm{rot},t}^{(g)}+\kappa_s\tanh(\mathbf u_{1,t}^{(g)})\odot\mathbf u_{2,t}^{(g)}\bigr),\qquad\|\mathbf s_t^{(g)}\|_{\mathrm{RMS}}\le 1</annotation></semantics></math></div>
+<p>组间再用双线性残差耦合。消融显示去掉 GSC 或关掉状态递归是所有组件里伤害最大的——这是架构的主承重墙。</p>
+<h3>2.2 Null-Key Attention：给「没见过的 token」一个不偷看前缀的出口</h3>
+<p>softmax 注意力强制前缀权重和为 1，生成全新 token 时注意力被迫把多余质量堆到位置 0（attention sink），把 sink 值混进残差流。Spancast 给每个头加一个零值向量的可学习 null key，前缀权重和变成：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><munder><mo>∑</mo><mrow><mi>j</mi><mo>∈</mo><mi mathvariant="script">M</mi><mo stretchy="false">(</mo><mi>i</mi><mo stretchy="false">)</mo></mrow></munder><msub><mi>p</mi><mrow><mi>i</mi><mi>j</mi><mo separator="true">,</mo><mi>h</mi></mrow></msub><mo>=</mo><mn>1</mn><mo>−</mo><msub><mi>p</mi><mi mathvariant="normal">∅</mi></msub><mo stretchy="false">(</mo><mi>i</mi><mo separator="true">,</mo><mi>h</mi><mo stretchy="false">)</mo><mo>∈</mo><mo stretchy="false">(</mo><mn>0</mn><mo separator="true">,</mo><mn>1</mn><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">\sum_{j\in\mathcal M(i)}p_{ij,h}=1-p_{\varnothing}(i,h)\in(0,1)</annotation></semantics></math></div>
+<p>新 token 上调大 null 权重即可让输出趋于零向量；复制长段时 null 权重自动掉到零、注意力锐化到匹配的前缀键。实测它几乎完全消除了草稿解码器的注意力 sink（原来位置 0 吸走 40%+ 注意力质量）。配合门控 pointer-generator 头做词表 softmax 与前缀直接复制的混合，标识符复制不走词表也能精确。</p>
+<h3>2.3 Masked Parallel Tree Decoding：常数深度搭树</h3>
+<p>三段共享解码器：Stage 0 并行打分初始跨度，Stage 1 因果路径评分算累计到达概率：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>π</mi><mi>k</mi></msub><mo>=</mo><munderover><mo>∏</mo><mrow><mi>j</mi><mo>=</mo><mn>1</mn></mrow><mi>k</mi></munderover><msub><mi>q</mi><mi>j</mi></msub><mo fence="true" stretchy="true" minsize="1.2em" maxsize="1.2em">(</mo><msubsup><mi>y</mi><mi>j</mi><mrow><mo stretchy="false">(</mo><mn>0</mn><mo stretchy="false">)</mo></mrow></msubsup><mo fence="true" stretchy="true" minsize="1.2em" maxsize="1.2em">)</mo></mrow><annotation encoding="application/x-tex">\pi_k=\prod_{j=1}^{k}q_j\bigl(y_j^{(0)}\bigr)</annotation></semantics></math></div>
+<p>Stage 2 按 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>π</mi><mrow><mi>a</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>⋅</mo><msub><mi>q</mi><mi>a</mi></msub><mo stretchy="false">(</mo><mover accent="true"><mi>y</mi><mo>~</mo></mover><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">\pi_{a-1}\cdot q_a(\tilde y)</annotation></semantics></math> 选 top-<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi></mrow><annotation encoding="application/x-tex">B</annotation></semantics></math> 分支点，掩码并行补全所有后缀，再扩一层得验证树。总深度 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>R</mi><mn>0</mn></msub><mo>+</mo><msub><mi>R</mi><mtext>path</mtext></msub><mo>+</mo><mn>2</mn><msub><mi>R</mi><mn>1</mn></msub></mrow><annotation encoding="application/x-tex">R_0+R_{\text{path}}+2R_1</annotation></semantics></math> 与跨度长度 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>K</mi></mrow><annotation encoding="application/x-tex">K</annotation></semantics></math> 无关——把草稿视界从 4 扩到 32，整树延迟几乎不动（约 2ms），而串行草稿器线性上涨。</p>
+</section>
+
+<section>
+<h2>3. 实验：接受长度与 ITL 双优，零样本 17 模型通吃</h2>
+<p>主战场 Qwen3-8B：Spancast（98.6M）在 13 个基准组中的 8 个拿到最长接受跨度，CanItEdit 峰值 12.31 tok/step、HumanEval+ 10.17，ITL 比自回归低 6–7 倍。对比对象里，1.05B 的目标耦合 DFlash 参数是它十倍多，却在几乎所有代码编辑与合成套件上落后——代价是低复用高熵任务（Agent、QA、LiveCodeBench、MT-Bench）上 DFlash 和 EAGLE-2 仍保有接受长度优势，因为它们直接读目标隐状态，Spancast 只看纯文本。</p>
+<p>零样本泛化是最大亮点：17 个目标模型（3B–32B，15 个家族）上平均接受 6.20–10.31 tok/step，全面压过全部 training-free 基线和 TLI，平均 7.80 tok/step、ITL 全面最低。32B 目标上的步时比已接近非参数的 SuffixTree。编辑密集的跨度上中位接受达 16.5 token。</p>
+<p>消融归因：Masked Parallel Tree Decoding 把平坦跨度的 4.45 提到 7.80，同时 ITL 再降近 40%；GSC 让 32-token 视界上的前缀存活衰减显著变慢。</p>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>「为草稿任务重新设计骨干」这条路被验证得相当扎实</strong>：多数投机解码工作在「怎么用草稿器」上做文章，本文回到「草稿器本身该长什么样」。代码任务的高前缀复用 + 局部分支结构，恰好同时打在 Transformer（无状态）和检索（怕低复用）的空档上。100M 预算下「NLL 更低但接受更短」的反例尤其值得记住——草稿器的评价标准应该始终是接受长度/树大小，不是困惑度。</li>
+<li><strong>零样本迁移是独立草稿器路线的刚需</strong>：目标模型换一代，目标耦合草稿器（EAGLE、Medusa）要重训，Spancast 只靠纯文本接口，17 模型零样本直接用。对多模型服务场景这是实打实的运维优势；代价是放弃隐状态访问后，在高熵开放生成上对 EAGLE-2/DFlash 的差距也是结构性的。</li>
+<li><strong>两个需要留意的点</strong>：一是 GSC 的单位范数约束加连续相位 RoPE 这些设计自由度不小，可复现性依赖放出的代码（GitHub 链接已给）；二是它的优势区间明确偏向编码负载，General QA 场景接近新文本生成，此时它只是「不输」神经基线，不是赢——选型时按工作负载的复用率分布判断。</li>
+<li><strong>与 HeadStart（2612.06227）同天挂出、正好互补</strong>：HeadStart 压的是起草与验证之间的轮间串行，前提是块草稿器已经够快；Spancast 把「快」本身再往下压（常数深度树、约 2ms 整树）。两者作用在不同维度，理论上可叠加。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.05048v1 原文；数据引自论文表 1–4 及图 3–4。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

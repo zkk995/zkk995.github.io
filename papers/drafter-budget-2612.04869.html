@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drafter 预算论文解读：草稿器好不好，取决于你给它多少预算</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+math{overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">理论分析</span><span class="tag">草稿器评测</span><span class="tag">温度调节</span><span class="tag">交叉熵率</span>
+<h1>The Budget Decides the Drafter：草稿器好不好，取决于你给它多少预算</h1>
+<p class="meta">The Budget Decides the Drafter: Cross-Entropy Rates for Speculative Decoding<br>（作者名单见原文） · <a href="https://arxiv.org/abs/2612.04869" target="_blank" rel="noopener">arXiv:2612.04869</a> v1 2026-12</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>服务系统里同一个草稿器要在 3-token 链到几百节点树之间各种预算下跑，但草稿器通常只用一个数字训练和比较。本文证明：<strong>单 token 的接受概率由总变差决定，大树的接受长度约等于 log B 除以草稿器在目标文本上的交叉熵</strong>——两个指标甚至能把草稿器排出相反的名次。预算还决定协议（小预算采样链、大预算树），协议决定草稿器该多「尖」。结论很实用：草稿器必须按服务预算、按协议来评测和调温。</div>
+
+
+<section>
+<h2>1. 问题：一个数字没法评判所有预算下的草稿器</h2>
+<p>开场例子很扎心：vLLM 里 Llama-3.2-1B 草稿器在温度 1.5 解码时，默认贪心起草<strong>比不用草稿器还慢</strong>，而同一草稿器改成采样起草快 1.94×。草稿器、预算（3 token）全都没变，变的只是「怎么从草稿分布里选 token」。贪心只是调温的极限（<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi><mo>→</mo><mi mathvariant="normal">∞</mi></mrow><annotation encoding="application/x-tex">\beta\to\infty</annotation></semantics></math>），所以这本质是「草稿器该多尖」的问题——而这个问题没有普适答案，它取决于预算。</p>
+<p>两种服役形态：vLLM 这类引擎跑 3–5 token 短链；EAGLE-2、Sequoia 这类方法长几十到几百节点的树。草稿器却通常一个损失训练、一个指标评测、原样上线。本文的贡献是把「预算 → 协议 → 锐度」这条因果链讲清楚并给出可证明的率。</p>
+</section>
+
+<section>
+<h2>2. 理论：首次穿越恒等式与交叉熵率</h2>
+<p>树验证有个对每个预算都成立的恒等式：<strong>目标模型接受的 token 数，恰好是草稿成本 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>−</mo><mi>log</mi><mo>⁡</mo><mi>q</mi></mrow><annotation encoding="application/x-tex">-\log q</annotation></semantics></math> 累加首次超过树内最大草稿成本之前的 token 数</strong>。对包含草稿器最可能 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi></mrow><annotation encoding="application/x-tex">B</annotation></semantics></math> 个前缀的 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>q</mi></mrow><annotation encoding="application/x-tex">q</annotation></semantics></math>-优先树，这个阈值以 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>log</mi><mo>⁡</mo><mi>B</mi></mrow><annotation encoding="application/x-tex">\log B</annotation></semantics></math> 增长，于是接受长度约：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi>A</mi><mo stretchy="false">(</mo><mi>B</mi><mo separator="true">;</mo><mi>q</mi><mo stretchy="false">)</mo><mo>=</mo><mfrac><mrow><mi>log</mi><mo>⁡</mo><mi>B</mi></mrow><mrow><msub><mi>C</mi><mi>T</mi></msub><mo stretchy="false">(</mo><mi>q</mi><mo stretchy="false">)</mo></mrow></mfrac><mo>+</mo><mi>o</mi><mo stretchy="false">(</mo><mi>log</mi><mo>⁡</mo><mi>B</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">A(B;q)=\frac{\log B}{C_T(q)}+o(\log B)</annotation></semantics></math></div>
+<p>其中 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>C</mi><mi>T</mi></msub><mo stretchy="false">(</mo><mi>q</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">C_T(q)</annotation></semantics></math> 是草稿器在目标温度 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>T</mi></mrow><annotation encoding="application/x-tex">T</annotation></semantics></math> 文本上的交叉熵：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mfrac><mn>1</mn><mi>n</mi></mfrac><munderover><mo>∑</mo><mrow><mi>t</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><mo>−</mo><mi>log</mi><mo>⁡</mo><mi>q</mi><mo stretchy="false">(</mo><msub><mi>Y</mi><mi>t</mi></msub><mo>∣</mo><msub><mi>Y</mi><mrow><mo>&lt;</mo><mi>t</mi></mrow></msub><mo stretchy="false">)</mo><mtext> </mtext><mover><mo stretchy="true" minsize="3.0em">→</mo><mpadded width="+0.6em" lspace="0.3em"><mrow><mtext> </mtext><mi>Pr</mi><mo>⁡</mo><mtext> </mtext></mrow></mpadded></mover><mtext> </mtext><msub><mi>C</mi><mi>T</mi></msub><mo stretchy="false">(</mo><mi>q</mi><mo stretchy="false">)</mo><mo separator="true">,</mo><mspace width="2em"/><mi>Y</mi><mo>∼</mo><msub><mi>p</mi><mi>T</mi></msub></mrow><annotation encoding="application/x-tex">\frac1n\sum_{t=1}^{n}-\log q(Y_t\mid Y_{&lt;t})\ \xrightarrow{\ \Pr\ }\ C_T(q),\qquad Y\sim p_T</annotation></semantics></math></div>
+<p>作者对<strong>相依文本</strong>证明了这个率（记忆无关情形可从失配 Tunstall 编码推出），采样列表在尾部条件下也达到同率。一阶意义下草稿器只通过交叉熵进入公式——而前向 KL 蒸馏最小化的正是它。</p>
+<p>另一边，单个采样 token 的接受概率由总变差决定：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi>Pr</mi><mo>⁡</mo><mo stretchy="false">[</mo><mtext>accept</mtext><mo stretchy="false">]</mo><mo>=</mo><mn>1</mn><mo>−</mo><mi mathvariant="double-struck">E</mi><mtext> </mtext><mrow><mi mathvariant="normal">T</mi><mi mathvariant="normal">V</mi></mrow><mo stretchy="false">(</mo><msub><mi>p</mi><mi>T</mi></msub><mo separator="true">,</mo><mtext> </mtext><mi>q</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">\Pr[\text{accept}]=1-\mathbb E\,\mathrm{TV}(p_T,\,q)</annotation></semantics></math></div>
+<p>关键在于：<strong>总变差和交叉熵可以把草稿器排出相反的名次</strong>。论文的精确例子里只改预算，更优的树草稿器在 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>B</mi><mo>=</mo><mn>12</mn></mrow><annotation encoding="application/x-tex">B=12</annotation></semantics></math> 处换人。可解模型进一步显示：任意长度采样链的最优解在「目标概率的中位数」处，任意预算树的最优解在「均值」处——两种协议会把锐度拉向不同方向。</p>
+<h3>调温：锐度即指数</h3>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>q</mi><mi>β</mi></msub><mo stretchy="false">(</mo><mo>⋅</mo><mo>∣</mo><mi>h</mi><mo stretchy="false">)</mo><mo>∝</mo><mi>q</mi><mo stretchy="false">(</mo><mo>⋅</mo><mo>∣</mo><mi>h</mi><msup><mo stretchy="false">)</mo><mi>β</mi></msup></mrow><annotation encoding="application/x-tex">q_\beta(\cdot\mid h)\propto q(\cdot\mid h)^{\beta}</annotation></semantics></math></div>
+<p><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi><mo>&gt;</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\beta&gt;1</annotation></semantics></math> 更尖、<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi><mo>&lt;</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\beta&lt;1</annotation></semantics></math> 更平。验证仍然精确，只改草稿 logits 的缩放。</p>
+</section>
+
+<section>
+<h2>3. 实验：协议定锐度，而不是树的大小</h2>
+<p>三个家族（Qwen3-8B/0.6B、Llama-3.1-8B/3.2-1B、Gemma-3-12B/1B+270M）共十三个草稿器。核心实验设计得很干净：所有 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi></mrow><annotation encoding="application/x-tex">\beta</annotation></semantics></math> 先在 30 条校准响应上选定、标准和判据全部预先固定，再上 100 条保留响应数目标调用次数。</p>
+<ul>
+<li><strong>协议效应</strong>：256 节点树校准的 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi></mrow><annotation encoding="application/x-tex">\beta</annotation></semantics></math> 用到 8 节点树上，只多花 0.26%（Qwen3）/0%（Llama）目标调用——树的大小无所谓；但用到 8-token 采样链上要多花 6.51% / 3.36%。锐度跟着协议走，不跟预算走。</li>
+<li><strong>十条响应定新草稿器的锐度</strong>：链取期望目标调用最小的 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi></mrow><annotation encoding="application/x-tex">\beta</annotation></semantics></math>，树取交叉熵最小的 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>β</mi></mrow><annotation encoding="application/x-tex">\beta</annotation></semantics></math>，不用建树。三个更大的 Qwen3/Gemma 草稿器上，这样选出的锐度让树的目标调用比未调温版降 10–14%。</li>
+<li><strong>调温抹平蒸馏目标之争</strong>：未调温时 forward-KL 草稿器在 Qwen3 树上比 TV 草稿器少 11% 调用、在链上反而多 3%；各自按协议调温后，树差距缩到 3%、链上反转到 1% 以内。DistillSpec 那句「最优蒸馏目标看任务」在这里有了机理解释：单 token 和大预算接受本来就是两个指标。</li>
+<li><strong>服役侧验证</strong>：SGLang + EAGLE-3 里负载越涨最快草稿越短——batch 8 时 12 种组合全部 8 节点树最快，batch 32 时全部退到 3-token 链，与理论的每节点成本预测一致。</li>
+</ul>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>这是那种「重排整个评测习惯」的理论工作</strong>：社区默认用单 token 接受率（本质是 TV）比较草稿器，但服务端大树场景真正由交叉熵决定。两个指标可以反向排序意味着：你在论文表格里选出的「最优草稿器」，换到另一种预算下可能就是次优。做草稿器的人应该把「按服务预算 × 协议评测」写进实验规范——这是本文最直接的行动项。</li>
+<li><strong>对用户自己的草稿器工作有直接参考价值</strong>：第五篇论文涉及草稿器训练目标，本文给出的「前向 KL 最小化大树接受长度的交叉熵率」「链与树偏好不同锐度」「调温抹平蒸馏目标差距」三条都可以直接作为实验设计的相关工作锚点和消融依据。十响应定锐度的免建树校准流程也是能立刻抄走的工程技巧。</li>
+<li><strong>理论的边界要说清</strong>：<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>log</mi><mo>⁡</mo><mi>B</mi><mi mathvariant="normal">/</mi><mi>C</mi></mrow><annotation encoding="application/x-tex">\log B/C</annotation></semantics></math> 是一阶项，实测在匹配根上真实树接受约两倍于一阶值（持续起草困难使然），恒等式本身精确、率只是渐近；二阶修正项能进一步降遗憾但公式更繁。另外结论建立在 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>q</mi></mrow><annotation encoding="application/x-tex">q</annotation></semantics></math>-优先树和温度缩放族上，学习型树构建（Sequoia 的动态树）不在覆盖范围。</li>
+<li><strong>采样链 1.94× 的例子值得单独记</strong>：温度 1.5 下贪心起草全面跑输自回归，说明「草稿器默认贪心」这个工程习惯在高温度下是反优化。采样起草在引擎里的默认地位值得重估。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.04869v1 原文；数据引自论文摘要、图 3–5 及第 5–7 节。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

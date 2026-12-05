@@ -1,23 +1,35 @@
 {
-  "updated": "2026-11-25",
+  "updated": "2026-12-05",
   "papers": [
+    {
+      "file": "papers/headstart-2612.06227.html",
+      "title": "HeadStart 论文解读：验证还没跑完，草稿已经备好了",
+      "arxiv": "2612.06227",
+      "date": "2026-12-05T22:37:00+08:00"
+    },
+    {
+      "file": "papers/native-draft-2612.05048.html",
+      "title": "Spancast 论文解读：给代码写一个非 Transformer 的原生草稿器",
+      "arxiv": "2612.05048",
+      "date": "2026-12-05T22:37:00+08:00"
+    },
+    {
+      "file": "papers/drafter-budget-2612.04869.html",
+      "title": "Drafter 预算论文解读：草稿器好不好，取决于你给它多少预算",
+      "arxiv": "2612.04869",
+      "date": "2026-12-05T22:37:00+08:00"
+    },
+    {
+      "file": "papers/specwam-2612.05210.html",
+      "title": "SpecWAM 论文解读：机器人动作chunk的草稿-修正解码，一小时训完",
+      "arxiv": "2612.05210",
+      "date": "2026-12-05T22:37:00+08:00"
+    },
     {
       "file": "papers/dice-2611.27891.html",
       "title": "DICE 论文解读：验证用的随机数先抽好，投机解码白捡 24.6% 吞吐",
       "arxiv": "2611.27891",
-      "date": "2026-11-26T00:08:30+08:00"
-    },
-    {
-      "file": "papers/draft-calibration-2611.33111.html",
-      "title": "Draft Calibration 论文解读：给草稿模型降降温，白捡 10% 的投机解码加速",
-      "arxiv": "2611.33111",
-      "date": "2026-11-26T00:08:10+08:00"
-    },
-    {
-      "file": "papers/legospec-2611.33004.html",
-      "title": "LEGOSpec 论文解读：把草稿模型拆成乐高，控制变量找出「哪个部件在起作用」",
-      "arxiv": "2611.33004",
-      "date": "2026-11-26T00:08:10+08:00"
+      "date": "2026-11-26T00:10:00+08:00"
     },
     {
       "file": "papers/fopl-2611.30338.html",
