@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capacity-Law Serving 论文解读：32GB 内存跑 235B MoE，卡脖子的是容量法则不是带宽</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">MoE 服务</span><span class="tag">专家卸载</span><span class="tag">NVMe 流式</span><span class="tag">容量法则</span><span class="tag">测量研究</span>
+<h1>Capacity-Law Serving：32GB 内存跑 235B MoE，卡脖子的是容量法则不是带宽</h1>
+<p class="meta">Capacity-Law Serving of a 235B Mixture-of-Experts Model on 32 GB Host Memory: Routing Traces and Union Demand on a Consumer SSD<br>Shriniwas Ramesh Suram · University of Cumberlands · <a href="https://arxiv.org/abs/2612.15529" target="_blank" rel="noopener">arXiv:2612.15529</a> v1 2026-08-27（cs.DC）</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>Qwen3-235B-A22B 的 4-bit 权重有 133 GB，塞不进 32 GB 内存的台式机。作者在一台 RTX 3070 闲置、纯 CPU 的 llama.cpp 工作站上，用 O_DIRECT 从 NVMe 逐层流式搬运专家权重把它跑了起来（0.29–0.38 tok/s），并发布了 94 层 top-8 路由轨迹，测出一条「专家并集法则」U(k)：<strong>k 个 token 的窗口平均需要约 19 个不同专家，超过 16 个内存槽位</strong>——所以「加大投机窗口 k=4」这条路在这台机器上被数据直接判死。这是一篇诚实的测量论文：贡献是轨迹、法则和一串负结果，而不是加速比。</div>
+
+<section>
+<h2>1. 问题：能跑起来，不等于能交互</h2>
+<p>MoE 的稀疏性让 235B 总参 / 22B 激活的模型在消费级硬件上「跑得起来」：每个 token 只需激活 top-8 专家。但已有工作的数字不能直接搬——Mixtral-8×7B 卸载能在 RTX 3060 上到 2–3 tok/s，MoE-Infinity 在商品 GPU 上降延迟 3.1–16.7×，可这些结论面对「133 GB 专家表 vs 21 Gi 可用内存」的几何关系全部失效。本文问的系统问题是：<strong>k 个 token 的窗口到底需要多少个不同专家（记作 U(k)），这个并集能不能装进 RAM 大小的槽位预算</strong>。这件事之所以关键，是因为投机解码的验证只有在 U(k) ≤ s（槽位数）时才便宜——一次 I/O 生成 k 个 token 的前提是这 k 个 token 要的专家并集都在内存里。</p>
+</section>
+
+<section>
+<h2>2. 测量设计：一台机器、一条 ladder、一批轨迹</h2>
+<p>硬件是 Windows 11 + WSL2，i9-12900，RTX 3070 全程闲置，约 32 GB 内存（WSL 限 22 GB），NVMe 上放 Qwen3-235B-A22B-Q4_K_M（133 GB，三路分片）。软件是 CPU-only 的 llama.cpp（PR#25294 分支），开 <code>--moe-stream-direct</code> 用 O_DIRECT 绕过页缓存直接流式读专家。每个头条数字都附了配置和判定文件，代码与轨迹开源于 <a href="https://github.com/Shriniwas410/capacity-law-serving" target="_blank" rel="noopener">GitHub</a>。</p>
+<p>I/O 这一层先立住了基线：同一 VHDX 上，mmap 顺序读只有 0.064 GB/s，而 O_DIRECT QD8 大块读能到 2.34–2.37 GB/s，差出 30 多倍。30B 模型的对照实验也印证这不是花架子：Qwen3-30B-A3B 上 mmap 1.71 tok/s vs 流式 3.41 tok/s，直接翻倍。</p>
+</section>
+
+<section>
+<h2>3. 关键数字：专家表、并集法则、以及两个负结果</h2>
+<h3>专家表 vs 内存条</h3>
+<p>Qwen3-235B-A22B 有 94 个 MoE 层、128 个专家、top-8 路由。Q4_K_M 下一个专家板（expert slab）是 10.85 MB，于是贪心解码每个 token 要搬 94×8×10.85 MB ≈ <strong>7.97 GB 专家字节</strong>。12 槽缓存需要 12×94×10.85 MB ≈ 11.96 GB 专家内存，实测峰值 RSS 16.70 GiB；16 槽还要再加约 4 GiB，作者没敢试。完整 mmap 直接死在给 CPU_REPACK 分配 105 GB 上。作者给可行性下的定义很清醒：<strong>可行性 = 专家表字节数 ÷ RAM 条大小</strong>，跟参数量没有直接关系。</p>
+<h3>并集法则 U(k)：投机窗口的天花板</h3>
+<p>作者用 llama-moe-trace 在四个领域（代码/通用/数学/医疗）各录了 2048 个 token 的 94 层 top-8 路由轨迹，形状 (94, 2048, 8)。核心测量结果：</p>
+<table>
+<tr><th>领域</th><th>U(4)</th><th>U(4)/32</th><th>lag-1 重用 / 随机</th><th>倍率</th></tr>
+<tr><td>code</td><td>18.35</td><td>0.573</td><td>0.479 / 0.256</td><td>1.87×</td></tr>
+<tr><td>general</td><td>18.87</td><td>0.590</td><td>0.463 / 0.203</td><td>2.27×</td></tr>
+<tr><td>math</td><td>20.00</td><td>0.625</td><td>0.406 / 0.186</td><td>2.19×</td></tr>
+<tr><td>medical</td><td>18.71</td><td>0.585</td><td>0.459 / 0.236</td><td>1.95×</td></tr>
+<tr><td><strong>均值</strong></td><td><strong>18.98</strong></td><td>0.59</td><td>—</td><td>≈2.1×</td></tr>
+</table>
+<p>解读：4-token 窗口平均要 18.98 个不同专家，超过 16 槽；相邻 token 的 8 专家集合完全相同的概率只有 0.26%。并集共享是真实存在的（U(4)/32 ≈ 0.59，比 32 个独立选择省四成），但省完还是装不进 16 槽。代码域 U(2)=12.17——连两 token 窗口都超 12 槽。</p>
+<h3>准入模拟：逐层均值好看，引擎口径打回原形</h3>
+<p>用目标路由（并集共享的上界）做最长前缀准入模拟，12 槽时逐层平均准入长度 T=1.54（k=2），看着还行；但引擎真正关心的是 <strong>94 层取最小值</strong>：T=1.001，p(T≥2)=0.12%，平均每个窗口约 43 层溢出。也就是说在 12 槽预算下，任何「按并集准入」的引擎实际都退化为逐 token 贪心。8 槽时 T=1.003，同样是贪心。</p>
+<h3>负结果一：CPU 解码速度</h3>
+<p>8 槽 O_DIRECT 0.29 tok/s，12 槽 0.38 tok/s（RSS 16.70 GiB）。作者明说：这不是交互式速度，只是这台机器上可行的 CPU 流式阶梯。</p>
+<h3>负结果二：预取不是杠杆</h3>
+<p>在轨迹上模拟带预取的逐层缓存（预取占槽位、目标为 demand misses）：lag-2 因果预取在 16 槽下对 LRU→OPT 差距的恢复率是 <strong>0%</strong>，在 8/12 槽下反而更差；按频率钉住热点专家也比 LRU 差。唯一能把 miss 从 ~280 砍到 23 的是「非因果的 oracle-next」——而那个天花板只有引擎能装下并集时才兑现得了，绕回来还是 U(k)≤s 的问题。</p>
+<div class="warn">作者把边界划得很清楚：本文不报告任何投机解码加速比，那是另一篇稿子的事；配套的训练期路由局部性实验（137M 路由器加局部性损失，miss 降 60% 但全部过不了 ≤1% 困惑度门槛）也是单独的负结果，不混进本文的表格。</div>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>「容量法则，不是带宽口号」这个定位是全文最值钱的一句话</strong>。MoE 卸载领域充斥着「带宽不够所以慢」的直觉，本文用一条 U(k) 曲线说明：在槽位预算装不下并集之前，谈带宽、谈预取、谈投机窗口都是空转。把系统问题翻译成一条可测的几何约束，这是测量论文该有的样子。</li>
+<li><strong>负结果的密度罕见地高</strong>：预取恢复 0%、频率钉扎更差、准入长度退化为 1.003、训练期局部性损失过不了困惑度门槛——每一条都堵死了一条「显而易见」的路。对做 MoE 服务的人来说，这批负结果比任何正加速都省时间。</li>
+<li><strong>逐层均值 vs 引擎最小值的对比是全文最容易被误读、也最诚实的数字</strong>：T=1.54 和 T=1.001 都是「真的」，但只有后者对应引擎现实。作者没有挑好看的报，而是把两个口径都摆在表里并指明哪个才是决策依据——这种自我拆台式的严谨在系统论文里不多见。</li>
+<li><strong>对量化研究的启示</strong>：可行性公式是「专家表字节 ÷ RAM 条」，而专家表字节正是量化直接压缩的量。Q4 下 12 槽要 11.96 GB，如果专家侧能再压一半，同样内存就能装 24 槽——从表 2 看 24 槽时 k=4 的准入 T 能到 3.95，投机解码的杠杆立刻就活了。换句话说，<strong>量化是这条容量法则上唯一能移动 s 的变量</strong>，这把「为服务省内存」和「为投机解锁窗口」两条动机接到了一起，对做 MoE×低秩×量化方向的人是个值得记住的连接点。</li>
+<li><strong>局限</strong>：全部 235B 数字来自一台机器、一个 prompt 长度、一个种子；GPU 侧完全没用上（8 GB 显存装不下非 MoE 主干以外的部分）；0.3–0.4 tok/s 离「能用」还很远。它是一份扎实的几何测量，不是一套可部署的方案——作者自己也是这么定位的。</li>
+</ul>
+</section>
+
+<footer>
+解读基于 arXiv:2612.15529v1（2026-08-27）原文；数据引自论文表 1–3 及摘要。路由轨迹与测量文件见作者仓库 <a href="https://github.com/Shriniwas410/capacity-law-serving" target="_blank" rel="noopener">capacity-law-serving</a>。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
