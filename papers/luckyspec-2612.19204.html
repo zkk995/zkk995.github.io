@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LuckySpec 论文解读：MoE 投机解码的专家剪枝，免训练白捡两成吞吐</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">MoE 推理</span><span class="tag">投机解码</span><span class="tag">专家剪枝</span><span class="tag">免训练</span><span class="tag">验证器</span>
+<h1>LuckySpec：MoE 投机解码的专家剪枝，免训练白捡两成吞吐</h1>
+<p class="meta">LuckySpec: Window-Aware Expert Pruning for Speculative Decoding in Sparse Mixture-of-Experts Models<br>Liangrui Li · Independent Researcher · <a href="https://arxiv.org/abs/2612.19204" target="_blank" rel="noopener">arXiv:2612.19204</a> v1 2026-12-11（cs.LG）· 代码与基准档案 <a href="https://github.com/larryllr/LuckySpec" target="_blank" rel="noopener">GitHub</a></p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>投机解码在稠密模型上是「验证 T 个 token 几乎不比验证 1 个贵」，可到了 512 专家取 top-10 的超稀疏 MoE 上，这个便宜没了——验证窗口越大，各 token 路由到的专家并集越大，显存流量跟着涨，窗口开到 16 反而比 8 慢。LuckySpec 不训练任何东西，靠两招把流量压回去：<strong>CoPrune</strong> 按窗口聚合的路由效用剪专家（每 token 的 top-k<sub>min</sub> 核心专家保底），<strong>DriftGuard</strong> 在带护栏的前提下适度放宽草稿接受判据。单卡 Blackwell 跑 Qwen3.8-125B，只开剪枝就白拿 18.7–20.1% 解码吞吐，精度逐题几乎不动。</div>
+
+<section>
+<h2>1. 问题：MoE 把投机解码的「免费验证」变贵了</h2>
+<p>稠密 Transformer 的 batch-1 解码是带宽瓶颈：验证 T 个候选 token，每个前馈权重矩阵只从显存读一次，流量摊到 T 个 token 头上，所以「一次验证多拿几个 token」近乎免费。这套逻辑的前提是<strong>权重集合固定</strong>。</p>
+<p>超稀疏 MoE 把前提打破了。每个 token 只激活 top-k 个专家，验证窗口里 T 个 token 各选各的，MoE 层实际要加载的是所有 token 路由结果的<strong>并集</strong>：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi>U</mi><mo stretchy="false">(</mo><mi>T</mi><mo stretchy="false">)</mo><mo>=</mo><munderover><mo>⋃</mo><mrow><mi>t</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>T</mi><mo>−</mo><mn>1</mn></mrow></munderover><msub><mi mathvariant="script">E</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">U(T)=\bigcup_{t=0}^{T-1}\mathcal{E}_{t}</annotation></semantics></math></div>
+<p>作者给它起了个名字叫「MoE 集卡墙」（Coupon-Collector Wall）：窗口越长，凑齐的「卡」越多。在 i.i.d. 路由假设下，期望并集大小有闭式上界：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi mathvariant="double-struck">E</mi><mo fence="false" stretchy="true" minsize="1.2em" maxsize="1.2em">[</mo><mi mathvariant="normal">∣</mi><mi>U</mi><mo stretchy="false">(</mo><mi>T</mi><mo stretchy="false">)</mo><mi mathvariant="normal">∣</mi><mo fence="false" stretchy="true" minsize="1.2em" maxsize="1.2em">]</mo><mo>=</mo><munderover><mo>∑</mo><mrow><mi>e</mi><mo>=</mo><mn>1</mn></mrow><mi>E</mi></munderover><mo fence="true" stretchy="true" minsize="1.8em" maxsize="1.8em">(</mo><mn>1</mn><mo>−</mo><mo stretchy="false">(</mo><mn>1</mn><mo>−</mo><msub><mi>q</mi><mi>e</mi></msub><msup><mo stretchy="false">)</mo><mi>T</mi></msup><mo fence="true" stretchy="true" minsize="1.8em" maxsize="1.8em">)</mo><mo>≤</mo><mi>E</mi><mrow><mo fence="true">(</mo><mn>1</mn><mo>−</mo><msup><mrow><mo fence="true">(</mo><mn>1</mn><mo>−</mo><mfrac><mi>k</mi><mi>E</mi></mfrac><mo fence="true">)</mo></mrow><mi>T</mi></msup><mo fence="true">)</mo></mrow></mrow><annotation encoding="application/x-tex">\mathbb{E}\big[|U(T)|\big]=\sum_{e=1}^{E}\Bigl(1-(1-q_{e})^{T}\Bigr)\leq E\left(1-\left(1-\frac{k}{E}\right)^{T}\right)</annotation></semantics></math></div>
+<p>实测比理论更直观：Qwen3.8-125B（512 专家、top-10、48 层）在单卡 RTX PRO 6000 上，普通自回归解码每层加载 10 个专家、5.09 ms/窗口；投机窗口开到 8，每层要 34.8 个专家、8.72 ms（+69%）；开到 16 要 37.5 个、9.79 ms（+92%）。<strong>验证延迟涨得比接受 token 快，未剪枝的投机吞吐在窗口 8 见顶（460.9 tok/s），开到 12、16 反而掉头向下</strong>。代码任务更惨：HumanEval 的高接受窗口平均每层 46 个专家，第 0 层超过 60 个。</p>
+</section>
+
+<section>
+<h2>2. CoPrune：按窗口效用剪专家，核心专家保底</h2>
+<p>剪枝的难点是「剪掉谁」：全局按专家热度砍（MoE-Spec 的 top-B 截断）会让少数派 token 失去自己路由的专家——离群 token 的精度从 86.3% 掉到 81.8% 甚至 70%。CoPrune 的方案是三步：</p>
+<ul>
+<li><strong>核心保底</strong>：每个 token 无条件保留自己路由权重最高的 top-k<sub>min</sub> 个专家（k<sub>min</sub>≥2），这些「核心专家」的并集必加载。</li>
+<li><strong>免费复用</strong>：窗口里任何 token 只要路由到已加载的核心专家，零边际成本直接放行——专家权重已经在显存里了。</li>
+<li><strong>效用准入</strong>：剩下的「尾部专家」按窗口聚合归一化路由效用排序，效用过阈值才加载：</li>
+</ul>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi>U</mi><mo stretchy="false">(</mo><mi>e</mi><mo stretchy="false">)</mo><mo>=</mo><munderover><mo>∑</mo><mrow><mi>t</mi><mo>=</mo><mn>0</mn></mrow><mrow><mi>T</mi><mo>−</mo><mn>1</mn></mrow></munderover><munder><mo>∑</mo><mrow><mi>j</mi><mo>:</mo><mtext> </mtext><msub><mi>e</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub><mo>=</mo><mi>e</mi></mrow></munder><msub><mi>w</mi><mrow><mi mathvariant="normal">n</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">m</mi></mrow></msub><mo stretchy="false">(</mo><mi>t</mi><mo separator="true">,</mo><mi>j</mi><mo stretchy="false">)</mo></mrow><annotation encoding="application/x-tex">U(e)=\sum_{t=0}^{T-1}\sum_{j:\,e_{t,j}=e}w_{\mathrm{norm}}(t,j)</annotation></semantics></math></div>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>m</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub><mo>=</mo><mi mathvariant="double-struck">I</mi><mo fence="false" stretchy="true" minsize="1.2em" maxsize="1.2em">[</mo><mtext> </mtext><mi>r</mi><mo stretchy="false">(</mo><mi>t</mi><mo separator="true">,</mo><mi>j</mi><mo stretchy="false">)</mo><mo>&lt;</mo><msub><mi>k</mi><mi>min</mi><mo>⁡</mo></msub><mtext> </mtext><mo>∨</mo><mtext> </mtext><msub><mi>e</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub><mo>∈</mo><msub><mi mathvariant="script">E</mi><mrow><mi mathvariant="normal">c</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi></mrow></msub><mtext> </mtext><mo>∨</mo><mtext> </mtext><mi>U</mi><mo stretchy="false">(</mo><msub><mi>e</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub><mo stretchy="false">)</mo><mo>≥</mo><msub><mi>w</mi><mi>min</mi><mo>⁡</mo></msub><mtext> </mtext><mo fence="false" stretchy="true" minsize="1.2em" maxsize="1.2em">]</mo></mrow><annotation encoding="application/x-tex">m_{t,j}=\mathbb{I}\big[\,r(t,j)&lt;k_{\min}\ \lor\ e_{t,j}\in\mathcal{E}_{\mathrm{core}}\ \lor\ U(e_{t,j})\geq w_{\min}\,\big]</annotation></semantics></math></div>
+<p>被剪掉的槽位不是简单丢弃，而是把保留权重重新缩放、保持每个 token 的权重和不变：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mover accent="true"><mi>w</mi><mo>^</mo></mover><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub><mo>=</mo><msub><mi>w</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub><mo>⋅</mo><mstyle scriptlevel="0" displaystyle="true"><mfrac><msub><mi>S</mi><mi>t</mi></msub><mrow><munder><mo>∑</mo><mrow><mi>i</mi><mo>∈</mo><msub><mi>K</mi><mi>t</mi></msub></mrow></munder><msub><mi>w</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>i</mi></mrow></msub></mrow></mfrac></mstyle><mo separator="true">,</mo><mspace width="1em"/><mi>j</mi><mo>∈</mo><msub><mi>K</mi><mi>t</mi></msub></mrow><annotation encoding="application/x-tex">\hat{w}_{t,j}=w_{t,j}\cdot\dfrac{S_{t}}{\sum_{i\in K_{t}}w_{t,i}},\quad j\in K_{t}</annotation></semantics></math></div>
+<p>这套规则不是拍脑袋，作者证明了它最优：在「保留归一化路由质量减去每专家惩罚」的目标下，阈值规则恰好取到最优解；硬预算 M 个专家时按效用取前 M 名全局最优：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><munder><mrow><mi>max</mi><mo>⁡</mo></mrow><mrow><mi>S</mi><mo>⊆</mo><msub><mi mathvariant="script">E</mi><mrow><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">l</mi></mrow></msub></mrow></munder><munder><mo>∑</mo><mrow><mi>e</mi><mo>∈</mo><mi>S</mi></mrow></munder><mi>U</mi><mo stretchy="false">(</mo><mi>e</mi><mo stretchy="false">)</mo><mo>−</mo><msub><mi>w</mi><mi>min</mi><mo>⁡</mo></msub><mi mathvariant="normal">∣</mi><mi>S</mi><mi mathvariant="normal">∣</mi></mrow><annotation encoding="application/x-tex">\max_{S\subseteq\mathcal{E}_{\mathrm{tail}}}\sum_{e\in S}U(e)-w_{\min}|S|</annotation></semantics></math></div>
+<p>还有一条 L<sub>2</sub> 扰动界：剪枝造成的输出偏差被「被剪权重质量 × 专家输出差异」控制，ε<sub>t</sub>=0 时严格无损：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mi mathvariant="normal">∥</mi><msub><mover accent="true"><mi>y</mi><mo>^</mo></mover><mi>t</mi></msub><mo>−</mo><msub><mi>y</mi><mi>t</mi></msub><msub><mi mathvariant="normal">∥</mi><mn>2</mn></msub><mo>=</mo><msub><mi>S</mi><mi>t</mi></msub><mtext> </mtext><msub><mi>ϵ</mi><mi>t</mi></msub><mtext> </mtext><mi mathvariant="normal">∥</mi><msub><mi>μ</mi><mrow><mrow><mi mathvariant="normal">k</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">p</mi><mi mathvariant="normal">t</mi></mrow><mo separator="true">,</mo><mi>t</mi></mrow></msub><mo>−</mo><msub><mi>μ</mi><mrow><mrow><mi mathvariant="normal">d</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">p</mi></mrow><mo separator="true">,</mo><mi>t</mi></mrow></msub><msub><mi mathvariant="normal">∥</mi><mn>2</mn></msub><mo>≤</mo><mn>2</mn><msub><mi>S</mi><mi>t</mi></msub><mtext> </mtext><msub><mi>ϵ</mi><mi>t</mi></msub><munder><mrow><mi>max</mi><mo>⁡</mo></mrow><mi>j</mi></munder><mi mathvariant="normal">∥</mi><msub><mi>f</mi><msub><mi>e</mi><mrow><mi>t</mi><mo separator="true">,</mo><mi>j</mi></mrow></msub></msub><mo stretchy="false">(</mo><msub><mi>x</mi><mi>t</mi></msub><mo stretchy="false">)</mo><msub><mi mathvariant="normal">∥</mi><mn>2</mn></msub></mrow><annotation encoding="application/x-tex">\|\hat{y}_{t}-y_{t}\|_{2}=S_{t}\,\epsilon_{t}\,\|\mu_{\mathrm{kept},t}-\mu_{\mathrm{drop},t}\|_{2}\leq 2S_{t}\,\epsilon_{t}\max_{j}\|f_{e_{t,j}}(x_{t})\|_{2}</annotation></semantics></math></div>
+<p>扩展版 CoPrune+ 把位置折扣（窗口前段存活率高，λ<sup>t</sup> 折扣）、异构取数成本（显存常驻专家零代价、PCIe 卸载专家高代价）和逐层核心下限都纳入同一框架，把规则推广到部分卸载和小批量并发场景。</p>
+<div class="warn">一个要诚实交代的点：因为效用是整个窗口聚合的，窗口早段的验证选择可能依赖后面的草稿 token——所以 LuckySpec-Prune 是<strong>近似验证器</strong>，不是与未剪枝等价的无损验证器。作者全程用未剪枝自回归解码作参照，而不是宣称无损。</div>
+</section>
+
+<section>
+<h2>3. DriftGuard：放宽验证判据，但给关键 token 上锁</h2>
+<p>第二招和剪枝正交：放宽草稿接受判据，让更多「差一点」的草稿 token 被接受，拉长接受段。裸的分布松弛（FSD、JuDi 一类）问题在于不设防——把「18」换成「12」这种单步亏损 0.26 nats 的替换，在数学和代码里足以毁掉整条推理链。实测无护栏松弛让 4096-token 长链压力测试从 88/100 掉到 80/100。</p>
+<p>DriftGuard 用五道闸门把松弛关进笼子：</p>
+<ul>
+<li><strong>闸门 1 · 双向红线词表</strong>：数字、运算符、代码关键字、CJK 数字与否定词、EOS、工具调用区间内的 token 一律不许替换（Qwen3.8-125B 词表的 6.6%，16,410/248,320）。草稿或验证任一侧命中红线即拒绝松弛。</li>
+<li><strong>闸门 2 · 目标过锐保护</strong>：目标分布对正确 token 已经很自信（p≥τ<sub>sharp</sub>）时不放宽。</li>
+<li><strong>闸门 3 · 支撑位下限</strong>：草稿 token 排名和概率都要够高。</li>
+<li><strong>闸门 4 · 锚点间距</strong>：连续松弛最多 m 个 token，精确匹配即重置。</li>
+<li><strong>闸门 5 · O(1) 泄漏积分账本</strong>：全程只记一个标量，累计「截断对数概率亏损」，超上限 D<sub>max</sub> 就停止松弛：</li>
+</ul>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>s</mi><mi>t</mi></msub><mo>=</mo><mi>max</mi><mo>⁡</mo><mtext> ⁣</mtext><mo fence="false" stretchy="true" minsize="1.8em" maxsize="1.8em">(</mo><mn>0</mn><mo separator="true">,</mo><mtext> </mtext><mi>ln</mi><mo>⁡</mo><mfrac><mrow><msub><mi>p</mi><mi>t</mi></msub><mo stretchy="false">(</mo><msub><mi>y</mi><mi>t</mi></msub><mo stretchy="false">)</mo></mrow><mrow><msub><mi>p</mi><mi>t</mi></msub><mo stretchy="false">(</mo><msub><mi>d</mi><mi>t</mi></msub><mo stretchy="false">)</mo></mrow></mfrac><mo fence="false" stretchy="true" minsize="1.8em" maxsize="1.8em">)</mo><mo separator="true">,</mo><mspace width="2em"/><mtext>仅当 </mtext><mi>γ</mi><msub><mi>L</mi><mrow><mi>t</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>+</mo><msub><mi>s</mi><mi>t</mi></msub><mo>≤</mo><msub><mi>D</mi><mi>max</mi><mo>⁡</mo></msub><mtext> 时放宽</mtext></mrow><annotation encoding="application/x-tex">s_{t}=\max\!\Big(0,\ \ln\frac{p_{t}(y_{t})}{p_{t}(d_{t})}\Big),\qquad \text{仅当 } \gamma L_{t-1}+s_{t}\leq D_{\max} \text{ 时放宽}</annotation></semantics></math></div>
+<p>作者证明了账本的折扣和、滑窗和与渐近速率都有界。实测红线词表在 1,983 个评测题上拦下了 4.7–5.0 万次敏感替换，而无护栏基线只拦下约 1 千次——这就是 87/100 对 80/100 的差距来源。</p>
+</section>
+
+<section>
+<h2>4. 实验：数字与适用边界</h2>
+<h3>主结果：单卡 Blackwell，Qwen3.8-125B（512E top-10）</h3>
+<table>
+<tr><th>方法</th><th>解码 tok/s（All-14）</th><th>GSM8K</th><th>HumanEval</th><th>MATH-500</th></tr>
+<tr><td>普通自回归</td><td>196.3</td><td>86.2%</td><td>92.7%</td><td>73.6%</td></tr>
+<tr><td>未剪枝投机（窗口 8）</td><td>467.4</td><td>86.2%</td><td>92.7%</td><td>73.6%</td></tr>
+<tr><td>MoE-Spec 截断（B=19）</td><td>515.7</td><td>84.8%</td><td>93.3%</td><td>74.4%</td></tr>
+<tr><td class="hl">LuckySpec-Prune</td><td class="hl">557.9（+19.3%）</td><td class="hl">86.3%</td><td class="hl">93.9%</td><td class="hl">73.8%</td></tr>
+<tr><td>LuckySpec-Full（D=5.5）</td><td>619.2（+32.5%）</td><td>84.2%</td><td>92.7%</td><td>73.8%</td></tr>
+</table>
+<p>只开剪枝：GSM8K 488.9→583.4、HumanEval 549.4→659.6、MATH-500 493.4→585.7 tok/s，三套全量基准的正确题数分别 +1、+2、+1——逐题翻转基本是噪声级别的。开上 DriftGuard 后吞吐再涨，但 GSM8K 掉约 2 个点，这是明码标价的权衡。</p>
+<h3>消融：每个部件都有存在的理由</h3>
+<ul>
+<li>去掉权重重归一化：专家数几乎不变，GSM8K 掉 6.5 个点——重归一化是免费的精度保险。</li>
+<li>去掉首尾 2 层保护：多剪 2.1 个专家，GSM8K 掉 3.0 个点——边界层路由分散，动不得。</li>
+<li>核心下限 k<sub>min</sub>=1：GSM8K 崩到 71.8%——k<sub>min</sub>≥2 是底线。</li>
+<li>单独开 DriftGuard（不剪枝）：接受段变长反而把专家并集从 34.8 推到 37.6，验证延迟 +6.1%，吞吐只赚 6.5%——<strong>松弛和剪枝必须一起上</strong>，这也是全文标题里「window-aware」的另一半含义。</li>
+</ul>
+<h3>跨硬件与弱卡场景</h3>
+<p>24 GB 的 L4 上跑 Qwen4-35B-A3B：叠加在蒸馏 MTP drafter 上 +5.9–12.3%；零训练的 CoPrune+/DriftGuard+ 扩展把独立解码增益拉到 20.8–33.0%；专家缓存受限（5120 槽）时 PCIe 未命中砍掉 86.2%，GSM8K 保持 96%；8 路并发投机服务从拖慢 10.9% 翻成领先 7.1%。弱卡、卸载、小批量并发这些「穷场景」反而是这套方法最亮的地方。</p>
+<div class="warn">适用边界（作者自己在结论里列的）：①近似验证器，松弛部分有任务相关的精度权衡；②MoE-Spec 对比只测了无短名单替换的截断变体，无护栏松弛对照也是代理规则而非完整 FSD/JuDi；③红线词表只覆盖英文、代码、数学和 CJK，其他文字要自己扩；④只适用于单流到小批量的带宽瓶颈场景（测到 B=8），大批量下所有专家都活跃，瓶颈回到算力。</div>
+</section>
+
+<section>
+<h2>5. 与我们方向的关联</h2>
+<p>这篇我一开始是当投机解码的新论文看的，读完发现它其实落在<strong>结构化 MoE 压缩</strong>的地盘上：专家剪枝和 MoE-SVD 那类结构化分解、低秩×量化压缩是同一张地图上的邻居——都在回答「MoE 的专家表里哪些自由度是冗余的」，只是 LuckySpec 把剪枝做成了推理时逐窗口的动态决策，而不是离线的静态压缩。</p>
+<p>更值得记下的是它和第五篇的对话空间：CoPrune 的核心操作是<strong>按聚合路由效用做加权选择，再对保留权重做保和重归一化</strong>，配套的 L<sub>2</sub> 扰动界（被剪质量 × 输出差异）和我们的误差传播界是同一类对象——都在刻画「删掉一部分成分后，输出偏差被什么量控制」。它把「有损验证换吞吐」做成了带形式化边界的框架，这正好是我们做 MoE 低秩×量化误差传播时可以引用和对照的表述。related work 里值得给它留一段：不是竞品（它不动权重、不做低秩），但「剪枝-重归一化-扰动界」这条线和我们共享方法论。</p>
+<p>工程上它也实用：免训练、即插即用、弱卡收益最大，Qwen 系超稀疏 MoE 用户可以直接抄作业。代码和 2,083 题的评测档案都开源了。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2612.19204v1（2026-12-11）原文；数字引自论文摘要、表 1–3 及正文。代码与基准档案见 <a href="https://github.com/larryllr/LuckySpec" target="_blank" rel="noopener">larryllr/LuckySpec</a>。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

@@ -1,6 +1,12 @@
 {
-  "updated": "2026-12-12",
+  "updated": "2026-12-17",
   "papers": [
+    {
+      "file": "papers/luckyspec-2612.19204.html",
+      "title": "LuckySpec 论文解读：MoE 投机解码的专家剪枝，免训练白捡两成吞吐",
+      "arxiv": "2612.19204",
+      "date": "2026-12-17T10:54:03+08:00"
+    },
     {
       "file": "papers/capacity-law-2612.15529.html",
       "title": "Capacity-Law Serving 论文解读：32GB 内存跑 235B MoE，卡脖子的是容量法则不是带宽",
