@@ -1,6 +1,12 @@
 {
-  "updated": "2026-12-17",
+  "updated": "2026-12-21",
   "papers": [
+    {
+      "file": "papers/padding-aware-2612.31105.html",
+      "title": "Padding-Aware 投机解码论文解读：确定性 serving 的填充位，别浪费在凑形状上",
+      "arxiv": "2612.31105",
+      "date": "2026-12-21T21:40:26+08:00"
+    },
     {
       "file": "papers/luckyspec-2612.19204.html",
       "title": "LuckySpec 论文解读：MoE 投机解码的专家剪枝，免训练白捡两成吞吐",
