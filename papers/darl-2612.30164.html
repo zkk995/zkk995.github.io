@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DARL 论文解读：文档解析里的扩散自回归混合解码，2.3 倍加速不丢结构正确性</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto;text-align:center}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">文档解析</span><span class="tag">多模态大模型</span><span class="tag">离散扩散</span><span class="tag">偏好优化</span><span class="tag">混合解码</span>
+<h1>DARL 论文解读：文档解析里的扩散自回归混合解码，2.3 倍加速不丢结构正确性</h1>
+<p class="meta">DARL: Efficient Document-to-Markup Generation via Look-Ahead Diffusion Trajectory Sampling<br>Wentao Yang · Yongxin Shi · Rui Tang · … · Lianwen Jin（华南理工 / 同花顺研究 / 华为）· <a href="https://arxiv.org/abs/2612.30164" target="_blank" rel="noopener">arXiv:2612.30164</a> v1 2026-12-18（cs.CL）· <a href="https://github.com/SCUT-DLVCLab/DARL" target="_blank" rel="noopener">GitHub</a></p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>文档解析（扫描页转 LaTeX 公式、HTML 表格）是自回归多模态模型的强项，但一个视觉块动辄上千个格式 token，逐 token 解码慢得没法实时。全并行扩散快，却在括号配对、表格对齐这类硬结构上崩；传统投机解码的 n-gram 先验在严格 markup 上也不灵。DARL 的折中是<strong>滑动扩散块</strong>：保住一段已验证的 AR 前缀保证语法绝对正确，窗口内用离散去噪并行投机未来 16 个 token，用「与上一步投机轨迹的一致性」做验证。训练侧两招：在线蒙特卡洛轨迹生成治曝光偏差，带前瞻奖励的轨迹偏好优化（DTPO）惩罚「局部看着对、后面带偏」的路径。dots.ocr-3B 上，OmniDocBench-1.5 加速 2.31× 且总分 87.69 反超 AR 基线，olmOCR-Bench 加速 2.27×、总分 81.7 对 78.9。</div>
+
+<section>
+<h2>1. 问题：结构化输出把并行解码的路堵了大半</h2>
+<p>文档解析的输出是 LaTeX、Markdown 表格这类 markup，token 之间有刚性依赖：一个括号错位能毁掉整段公式，一个对齐错误能毁掉整张表。三类加速方法在这里各有软肋：</p>
+<ul>
+<li><strong>标准投机解码</strong>：靠 n-gram 等启发式先验起草，闲聊文本好使，遇到严格 markup 就「灾难性失效」——起草先验抓不住结构约束；</li>
+<li><strong>全并行扩散</strong>：吞吐拉满，但没有严格的方向性上下文，频繁产出错配括号和错乱表格；而且不知道去噪何时该停，固定步数或置信度阈值要么欠精炼要么过精炼；</li>
+<li><strong>Jacobi / lookahead 一类</strong>：对通用文本有效，同样受制于启发式先验。</li>
+</ul>
+<p>DARL 的立场是不二选一：AR 的方向性上下文保结构，扩散的并行性保吞吐，两者在一个滑动窗口里共存。</p>
+</section>
+
+<section>
+<h2>2. 方法：滑动扩散块 + 两个训练策略</h2>
+<h3>滑动扩散块（SDB）</h3>
+<p>窗口大小 w=16。每一步的模型输入是「稳定上下文 y<sub>&lt;t</sub> + 投机窗口」，窗口里混着两部分：上一步 tentative 生成、尚未验证的部分轨迹 h，和待填充的 &lt;INIT&gt; 掩码 m。模型做一次离散去噪，同时精炼 h、填充 m；每步还照常产出一个 AR token。验证机制是拿当前扩散结果与上一步的投机轨迹做一致性检查，接受最长匹配前缀，首个分歧处截断——和投机解码的前缀接受同构，但候选来自扩散轨迹而不是草稿模型。作者声称该机制理论上保证与 AR 条件分布一致（PDARL ≡ PAR）。</p>
+<h3>在线蒙特卡洛轨迹生成（OMTG）</h3>
+<p>块并行模型的通病是曝光偏差：推理时模型要修正自己的不完美预测，训练时却用 ground truth 强制。OMTG 把轨迹构造搬进训练循环：对每个训练样本，随机切分窗口为 pickup 段（长 l<sub>p</sub>）和 initial 段（长 l<sub>n</sub>），冻结梯度、用当前模型以带温度的多项式采样生成 K=4 条候选轨迹，拼上 initial 掩码构成输入；监督信号是从序列头到窗口边界的整段交叉熵（DAR 损失）——不只监督窗口，让模型保留完整的 AR 生成能力，靠「自我纠错」消化投机噪声。</p>
+<h3>扩散轨迹偏好优化（DTPO）</h3>
+<p>交叉熵只管局部对错，管不了「这条轨迹对下一个窗口是否友好」。DTPO 把窗口生成当成 RL 问题，用 GRPO 式组内相对优势更新，奖励有两项：</p>
+<div class="formula">r<sub>1</sub> = len(LCP(ĥ, y<sub>target</sub>)) / |y<sub>target</sub>|　（即时准确率）<br>r<sub>2</sub> = len(LCP(ŷ<sub>future</sub>, y<sub>gt_future</sub>)) / l<sub>n</sub>　（前瞻一致性：拿轨迹拼上下文，看下一窗口预测得多准）</div>
+<p>总损失 L = λ<sub>1</sub>·L<sub>DAR</sub> + λ<sub>2</sub>·L<sub>DTPO</sub>（λ<sub>1</sub>=1，λ<sub>2</sub>=0.1），DAR 损失同时充当监督锚，不需要单独的参考模型。选 LCP 而不是编辑距离做奖励也有讲究：LCP 与滑动验证的从左到右接受行为精确对齐，实测比编辑距离奖励多赚 0.18× 加速（2.31× vs 2.13×）、少 37 次迭代。</p>
+</section>
+
+<section>
+<h2>3. 实验：数字与边界</h2>
+<h3>设置</h3>
+<p>从 dots.ocr-3B 初始化，自建 49K 样本的文档解析语料（杂志、试卷、教材、财报、旧扫描书等，PaddleOCR-VL 初标 + 人工精修），8×A800 训 2 个 epoch 约 5 天。基线含 Jacobi 解码、LADE、MSN、EAGLE-3（后两者在 dots.ocr 骨干上用同套数据重训以保证公平）。</p>
+<h3>主结果</h3>
+<table>
+<tr><th>基准</th><th>加速</th><th>平均迭代</th><th>总分</th><th>AR 基线</th></tr>
+<tr><td class="hl">OmniDocBench-1.5</td><td class="hl">2.31×</td><td class="hl">485.6</td><td class="hl">87.69</td><td>87.57</td></tr>
+<tr><td class="hl">olmOCR-Bench</td><td class="hl">2.27×</td><td class="hl">519.3</td><td class="hl">81.7</td><td>78.9</td></tr>
+</table>
+<p>对比同场竞技的加速方法：MSN 2.07× 但总分掉到 87.23，EAGLE-3 只有 1.74×，DiffusionVL 1.69× 且总分 85.92。olmOCR 上 Old Scans 类目从 41.6 跳到 62.5——这部分增益来自数据精修而非解码本身，作者也明说了。</p>
+<h3>消融：前瞻奖励是反超 AR 的关键</h3>
+<ul>
+<li>只有 SDB：1.98×，但总分掉到 87.21（并行解码的误差累积）；</li>
+<li>+即时奖励 r<sub>1</sub>：2.14×，总分回到 87.53；</li>
+<li>+前瞻奖励 r<sub>2</sub>：2.31×，总分 87.69 <strong>反超 AR 基线</strong>——惩罚「局部合理但全局漂移」的轨迹，给后续窗口留了稳定的语义地基，表格结构分（89.41）的提升最明显。</li>
+</ul>
+<h3>泛化与规模</h3>
+<p>即插即用测了四个骨干：Qwen3-VL-2B +2.33×、InternVL3.5-2B +2.20×、Nanonets-OCR2-3B +2.25×，精度波动 ±0.6% 以内。规模定律：InternVL3.5 从 2B 到 14B，加速从 2.20× 涨到 2.78×、迭代从 421.7 降到 337.4——模型越大去噪越准，扩散并行度的红利越大。窗口 w=16 是甜点：w=8 并行度不够，w&gt;16 预测不确定性指数增长、公式段尤其崩。</p>
+<div class="warn">适用边界（作者自己列的）：①开放式生成任务（如图说）未验证——前缀匹配类奖励对多正确路径的高熵生成可能过严；②实验只到 14B，70B+ 的最优窗口大小和去噪步数怎么随容量变是开放问题；③Old Scans 的大幅提升混入了数据精修的贡献，纯解码增益要打折看；④理论保证 PDARL ≡ PAR 依赖验证协议的精确实现，跨框架复现需留意。</div>
+</section>
+
+<section>
+<h2>4. 与我们方向的关联</h2>
+<p>这篇在投机解码盯守里的价值是<strong>把「验证什么」换掉了</strong>：候选不是草稿模型的输出，而是模型自己上一轮的扩散轨迹——验证退化成轨迹间的一致性检查，不需要第二个模型。这和 TriAD 的自投机（浅路径起草、全深度验证）是同一思想的两个变体，和 lookahead decoding 的「无草稿器并行」也有亲缘，但它把「轨迹质量」本身做成了训练目标（DTPO），这是它最不一样的部分。</p>
+<p>方法论上值得记的是<strong>用偏好优化对齐「解码时的接受行为」</strong>：r<sub>2</sub> 的前瞻奖励直接优化「这条轨迹能让下一个窗口更快收敛」，等于把推理时的接受长度当成了训练时的优化目标。这个「训练目标对齐解码协议」的思路，和我们做投机解码相关方向时「训练分布要匹配验证时的条件分布」的观察（TriAD 的在线蒸馏同理）是相通的，related work 里可以作为扩散×AR 混合解码的最新参照放一段。它不是竞品——任务域是文档解析，方法上也没有可迁移的理论工具——但「结构化输出约束下并行解码」这个问题设定，对我们理解扩散语言模型的适用边界很有参考价值。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2612.30164v1（2026-12-18）原文；数字引自论文摘要、表 1–6、图 2–7 及正文。代码见 <a href="https://github.com/SCUT-DLVCLab/DARL" target="_blank" rel="noopener">SCUT-DLVCLab/DARL</a>。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
