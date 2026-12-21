@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TriAD 论文解读：冻结 AR 骨干上的三模式模型，低秩适配把扩散能力装回来</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto;text-align:center}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">扩散语言模型</span><span class="tag">自投机解码</span><span class="tag">低秩适配</span><span class="tag">层跳过</span><span class="tag">Qwen3-8B</span>
+<h1>TriAD 论文解读：冻结 AR 骨干上的三模式模型，低秩适配把扩散能力装回来</h1>
+<p class="meta">TriAD: A Tri-Mode Autoregressive-Diffusion Language Model<br>Yong Liu · Yeonjoon Jung · … · Yingyan (Celine) Lin（Georgia Tech / NUS / Apple / UCLA）· <a href="https://arxiv.org/abs/2612.29567" target="_blank" rel="noopener">arXiv:2612.29567</a> v1 2026-12-17（cs.CL）· <a href="https://github.com/" target="_blank" rel="noopener">代码与模型已开源（见原文链接区）</a></p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>把预训练 AR 模型改造成扩散语言模型，通常要全量微调骨干（Nemotron-Labs-Diffusion 用了 300B token 的联合训练）。这篇先做了一组很有用的实证：AR→扩散的权重更新用截断 SVD 压到低秩，Fast-dLLM v2 这类 instruct→instruct 检查点能保住九成多性能，但 Dream-Base、Efficient-DLM 这类 base→base 检查点会崩到一成；<strong>崩了也没关系，把 SVD 初始化的 LoRA 因子加独立 norm 副本在 0.3B token 上微调，性能就追回全量扩散检查点的 0.9–3.1 个百分点以内</strong>。据此造出 TriAD：一个冻结 Qwen3-8B 骨干，靠可开关的 LoRA 同时支持 AR 生成、独立扩散、自投机解码三种模式。自投机模式用「保留后 16 层 + 隔层跳 FFN + 复用全深度 AR 上下文 KV」的浅扩散路径起草，平均接受长度 7.88、解码加速 5.47×，同时赢过 EAGLE-3 和 DFlash。</div>
+
+<section>
+<h2>1. 先回答一个前置问题：低秩够不够装下扩散？</h2>
+<p>作者没有直接上系统，而是先分析现有 AR 衍生扩散模型的权重更新 ΔW = W<sub>diffusion</sub> − W<sub>AR</sub>，用截断 SVD 做免训练重构 W<sup>r</sup> = W<sub>AR</sub> + P<sub>r</sub>(ΔW)，看能保住多少扩散性能：</p>
+<ul>
+<li><strong>instruct→instruct 检查点很能装</strong>：Fast-dLLM v2 7B 在 rank-512 下平均分 65.1，是全量扩散参照 66.8 的 97.5%；</li>
+<li><strong>base→base 检查点会崩</strong>：Efficient-DLM 8B 在 rank-512 只剩 7.1（参照 66.0，约 11%），Dream-7B-Base 同样惨烈。</li>
+</ul>
+<p>关键在第二步：对崩掉的两个模型，把 LoRA 因子初始化为 SVD 截断（B<sup>(0)</sup>A<sup>(0)</sup> = P<sub>r</sub>(ΔW)），连同独立的 norm 参数副本，只用 0.3B token 微调，骨干全程冻结——Dream-7B-Base 的 GSM8K 从 0.0 拉回 73.8（参照 74.8），Efficient-DLM 8B 从 0.7 拉回 85.1（参照 86.4），四个基准的剩余差距只有 0.9–3.1 个点。</p>
+<div class="warn">这里有个值得记住的辨析：SVD 投影后效果差，<strong>不代表低秩容量不够</strong>——SVD 最小化的是矩阵重构误差，不是生成质量；LoRA 优化的是训练目标本身。作者用这组实验把「SVD 压缩失败」和「低秩不可行」划清了界限。</div>
+</section>
+
+<section>
+<h2>2. TriAD：一个骨干，三种模式，一个开关</h2>
+<p>每个被适配的权重矩阵带一个二值门控：W(g) = W<sub>AR</sub> + g·BA。g=0 时回到原始 AR 矩阵和原始 norm——不需要额外的 AR 训练损失，原始行为原封不动。</p>
+<ul>
+<li><strong>AR 模式</strong>：关掉适配，标准因果注意力 + KV 缓存，八项基准与原模型逐项持平（均分 73.5）；</li>
+<li><strong>独立扩散模式</strong>：36 层适配全开，窗口内双向注意力迭代去噪，均分 70.7，比 Nemotron-Labs-Diffusion-8B 的 69.9 高，距 AR 模式 2.8 个点（IFEval 和 HumanEval 差距最大，GSM8K 几乎追平）；</li>
+<li><strong>自投机模式</strong>：浅扩散路径起草，原始全深度 AR 验证，贪心输出与原模型严格一致。</li>
+</ul>
+<h3>浅草稿路径：层跳过 + FFN 跳过 + KV 复用</h3>
+<p>低秩适配省参数不省计算——全深度草稿每次验证前还是要跑完整个骨干。TriAD 的省法有三层：</p>
+<ul>
+<li><strong>只留后 16 层</strong>（36 层里的 20–35）：层敏感性探针显示砍掉靠后的层对接受长度伤害最大，反过来说前面的层最冗余；早/均匀/晚三组 18 层路径对比，晚层路径每轮提交 6.5 token，是全深度 7.0 的 93%，而执行层数减半；</li>
+<li><strong>隔层跳 FFN</strong>：FFN 占每层注意力+FFN投影权重的 78.3%，而小批下草稿前向只有 γ 个窗口位置在用这些权重，带宽极不划算。做法是保留全部 16 个注意力子层（注意力才读得到上下文 KV），把保留层两两配对，每对只留后一个的 FFN——执行 16 个注意力 + 8 个 FFN 子层，权重访问省 39.1%；</li>
+<li><strong>复用全深度 AR 上下文 KV</strong>：草稿和验证共享一份持久上下文缓存，每个执行的草稿层直接读对应 AR 层的 KV，省掉单独建草稿缓存。</li>
+</ul>
+<p>预测窗口 γ=16（1 个锚 token + 15 个 mask），窗口内双向注意力、对前文只读 AR 缓存。训练两阶段：20K 步交叉熵（监督目标是 AR 模型自己生成的回复）+ 10K 步在线蒸馏（草稿自己提的案交给冻结 AR 打分，只监督验证能到达的前缀），共 15.7B token，可训练参数 289.7M——DFlash 的草稿器是 1.05B。</p>
+</section>
+
+<section>
+<h2>3. 实验：数字与边界</h2>
+<h3>自投机解码效率（单卡 H200，batch=1，Qwen3-8B）</h3>
+<table>
+<tr><th>方法</th><th>T=0 平均加速</th><th>T=0 平均接受长度 τ</th><th>T=1 平均加速</th><th>T=1 平均 τ</th></tr>
+<tr><td>EAGLE-3</td><td>1.94×</td><td>3.03</td><td>1.77×</td><td>2.86</td></tr>
+<tr><td>DFlash</td><td>4.75×</td><td>6.43</td><td>3.77×</td><td>5.46</td></tr>
+<tr><td class="hl">TriAD</td><td class="hl">5.47×</td><td class="hl">7.88</td><td class="hl">4.38×</td><td class="hl">6.45</td></tr>
+</table>
+<p>七项基准（GSM8K / MATH-500 / AIME 2025 / HumanEval / MBPP / LCB / MT-Bench）上两项指标全部领先，GSM8K 上加速最高 6.89×，MT-Bench 最低 2.82×。和 Nemotron-Labs-Diffusion 对比更能说明浅路径的效率：草稿前向 1.82 ms vs 5.97 ms，训练 15.7B token vs 300B，接受长度反而 9.51 vs 5.89（GSM8K，T=0）。</p>
+<h3>消融</h3>
+<ul>
+<li><strong>在线蒸馏值 0.6× 的加速</strong>：Stage 1 结束时均加速 4.89×、τ=7.15，Stage 2 拉到 5.47×、7.88——让草稿在训练时就见到「自己前面的提案被验证」的条件分布，比纯 teacher forcing 更贴近推理；</li>
+<li><strong>首拒位置分析</strong>：8 层全深度路径 53.1% 的验证轮在前 4 个位置就出首个拒绝，TriAD 只有 31.9%，与 16 层全深度路径（32.4%）几乎持平——用 8 个 FFN 的成本拿到了 16 层路径的接受分布。</li>
+</ul>
+<div class="warn">适用边界：①三模式共享一个骨干，独立扩散模式距 AR 仍有 2.8 个点，IFEval（79.3 vs 87.3）和 HumanEval（78.1 vs 82.3）差距明显，对指令遵循敏感的场景要掂量；②层跳过和 FFN 跳过的模式是按 Qwen3-8B 的层敏感性定死的，换骨干要重新探针；③解码效率全部在 batch=1 测得，小批内存受限场景是它的主场，大批量下未验证；④随机解码时草稿保持贪心、验证按目标采样匹配，协议与 DFlash 对齐，但跨框架复现要留意执行配置差异。</div>
+</section>
+
+<section>
+<h2>4. 与我们方向的关联</h2>
+<p>这篇对我们有两层直接相关。第一层是<strong>方法论同构</strong>：第 3 节那组「SVD 截断 + 低秩因子微调恢复」的实验，和第五篇 MoE-SVD 笔记里「结构化低秩分解逼近权重更新」是同一套语言——它给出的实证（instruct→instruct 更新天然低秩友好、base→base 需要 SVD 初始化再训练）可以直接引用为「权重更新的谱结构决定低秩可逼近性」的证据，而且它明确区分了重构误差最优和任务性能最优，这与我们误差传播界里「谱界不等于端到端界」的讨论是同一件事。</p>
+<p>第二层是<strong>自投机 + 扩散的混合解码</strong>：TriAD 的草稿器是扩散路径、验证器是 AR 骨干，和 DFlash（块扩散草稿器）一脉相承，但用 KV 复用 + 层/FFN 跳过把草稿延迟压到 1.82 ms，这个「浅扩散路径读全深度上下文」的设计对投机解码的草稿器设计是个可复用的模板。related work 里值得和 DFlash、Nemotron-Labs-Diffusion 一起放一段：不是竞品（我们不做解码加速），但「冻结骨干 + 低秩适配出第二能力」这条线，和第五篇的秩分配、第六篇的鲁棒子空间学习共享「低秩自由度预算」的问题意识。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2612.29567v1（2026-12-17）原文；数字引自论文摘要、表 1–4、图 2–7 及正文。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
