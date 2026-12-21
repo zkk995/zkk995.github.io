@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Padding-Aware 投机解码论文解读：确定性 serving 的填充位，别浪费在凑形状上</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto;text-align:center}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">确定性推理</span><span class="tag">LLM Serving</span><span class="tag">固定 shape</span><span class="tag">SGLang</span>
+<h1>Padding-Aware 投机解码论文解读：确定性 serving 的填充位，别浪费在凑形状上</h1>
+<p class="meta">Padding-Aware Adaptive Speculative Decoding for Efficient Deterministic LLM Serving<br>Jaeyeong Park · Changjo Lee · Myeonggyun Han（庆北大学）· <a href="https://arxiv.org/abs/2612.31105" target="_blank" rel="noopener">arXiv:2612.31105</a> v1 2026-12-18（cs.DC）</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>为了可复现，CoRun 这类固定 shape 解码把执行容量钉死在 M=128 行——批里活跃请求少的时候，剩下的位置全填 padding。实测混合峰值负载下 <strong>42.2% 的执行位置是纯 padding</strong>。这篇的做法很直接：这些位置本来就要过一遍前向，不如塞进投机候选去做验证，目标模型执行 shape 一行都不变。但作者的关键观察是「位置免费，草稿不免费」——多起草稿要花时间，接受率还逐请求、逐深度变化。于是用接受率预测器加轮次开销预测器，联合选批级草稿深度和逐请求验证长度。H200 上跑 Qwen3-32B，比 CoRun 端到端延迟降 37.9–59.6%，且输出 token 序列与选中 token 的对数概率逐位一致。</div>
+
+<section>
+<h2>1. 背景：可复现性把 padding 钉进了执行图</h2>
+<p>LLM 评测、回归测试、RL 训练都要求「同模型、同硬件、同配置跑两次，输出逐 token 一致」。麻烦在于连续批处理：请求动态进出批次，batch 组成变了，GPU kernel 的形状和归约顺序跟着变，浮点非结合性把这些数值差异放大成不同的生成结果。</p>
+<p>现有两条路：LLM-42 用「验证+恢复」按需强制确定性；CoRun 走固定 shape 解码——不管批里几个活跃请求，目标模型每次前向都按 M 行执行。后者保住了执行不变量，但代价是 <strong>B &lt; M 时，M−B 个位置全是 padding</strong>：不产生 token，却照常占着执行容量。</p>
+<p>作者用 BurstGPT 到达时间戳 + ShareGPT 长度回放了一个约 3.3 万请求的峰值负载（M=128），量了一下浪费有多大：</p>
+<ul>
+<li>活跃请求只占执行位置的 <strong>57.8%</strong>，padding 占 <strong>42.2%</strong>；</li>
+<li>worker 空闲率只有 1.9%——不是没活干，是干活的形状被 padding 撑着。</li>
+</ul>
+<p>这就是机会：投机解码的候选验证，恰好可以塞进这些 padding 位，且<strong>不增加目标模型的执行容量</strong>。约束只有一条：每个请求占 1 个自回归锚位，加上 K<sub>r</sub> 个验证位，总预算不超 M：</p>
+<div class="formula">Σ<sub>r=1..B</sub> (1 + K<sub>r</sub>) ≤ M</div>
+</section>
+
+<section>
+<h2>2. 关键观察：位置免费，草稿不免费</h2>
+<p> naive 的想法是把 padding 全填满。作者先算了一笔账：均匀分配 K = ⌊(M−B)/B⌋ 个草稿位、条件接受率 α 恒定时，每轮期望提交 P(B,α) 个 token；但草稿深度 D = ⌈(M−B)/B⌉ 意味着每轮要多做 D 次批量草稿前向，归一化收益是</p>
+<div class="formula">G<sup>SD</sup>(B,α) = P(B,α) / (1 + D·T<sub>d</sub>(B)/T<sub>AR</sub>)</div>
+<p>小批时 padding 多、要起草稿深，草稿延迟的账单很快吃掉 token 进度的收益——「零草稿成本」的对照线（G = P(B,α)）和真实收益线在小批处差距巨大。<strong>所以问题不是「填不填满」，而是「哪些位置值得填、草稿该走多深」</strong>。</p>
+</section>
+
+<section>
+<h2>3. 系统：四个部件，一个预算</h2>
+<h3>接受率预测器</h3>
+<p>验证只接受连续前缀，所以请求 r 验证 K<sub>r</sub> 个候选的期望收益是前缀存活概率的前缀和：ĝ<sub>r</sub>(K<sub>r</sub>) = Σ<sub>j≤K<sub>r</sub></sub> q̂<sub>r,j</sub>，其中 q̂<sub>r,j</sub> = Π<sub>ℓ≤j</sub> ĉ<sub>r,ℓ</sub>。系统用两个轻量逻辑回归分别预测「已生成候选」和「前瞻候选」的条件接受概率，特征是草稿置信度、请求上下文和近期接受历史；在 512 条 ShareGPT 提示上训练（与评测请求分离），Platt 缩放校准。预测错了只影响效率，不影响正确性——提交与否由目标模型验证说了算。</p>
+<h3>开销感知控制器</h3>
+<p>控制器联合选两个量：批级草稿深度 D 和逐请求验证长度 K = (K<sub>1</sub>,…,K<sub>B</sub>)，目标是最大化「期望提交 token 数 / 预测轮次延迟」。做法是增量式的：</p>
+<ul>
+<li>固定深度下，贪心分配：把 L = M−B 个验证位逐个给「可行的下一个前缀位置」中 q̂ 值最高者——因为 q̂ 随 j 单调不增，选更深候选不会挤掉同请求更浅的候选；</li>
+<li>每轮从 D=1 开始，评估「多起草一步」是否划算：ΔĜ &gt; λ·ΔT̂ 才扩展，λ 是估计的已提交 token 吞吐，ΔT̂ 由拟合实测轮次延迟的轻量回归给出（特征含批大小、上下文长度、验证长度异质性等）。</li>
+</ul>
+<h3>padding 感知验证引擎 + 确定性提交管理器</h3>
+<p>验证引擎把 B 个请求的 (锚位 + K<sub>r</sub> 个草稿位) 打包进固定 M 行，剩余位置照旧 padding；禁用 Split-KV 注意力避免按划分变化的归约顺序，请求级因果掩码隔离。提交管理器用 Gumbel-max 采样做 token 选择——噪声由「请求种子 + 逻辑输出位置 + 目标 token ID」哈希导出，与物理批次位置和投机长度无关；接受规则沿用 EAGLE 式目标 token 匹配，提交接受前缀加下一个目标 token，KV 缓存只保留已提交前缀对应的新条目。三者合起来保证跨轮次可复现。</p>
+</section>
+
+<section>
+<h2>4. 实验：数字与边界</h2>
+<h3>设置</h3>
+<p>SGLang v0.5.21 + EAGLE3 草稿模型，Qwen3-32B BF16（TP=1），单卡 H200。混合在线负载 1,320 条请求（HumanEval / GSM8K / ShareGPT / Blazedit），1–5 QPS，M=128，K<sub>max</sub>=3（离线校准选定）。基线：批不变核投机解码（BI-SD）、CoRun、LLM-42 全验证、非确定性投机解码（ND-SD，仅性能参照）。</p>
+<h3>主结果</h3>
+<table>
+<tr><th>对比</th><th>E2E 延迟</th><th>TPOT</th><th>备注</th></tr>
+<tr><td class="hl">vs CoRun</td><td class="hl">−37.9% ~ −59.6%</td><td class="hl">−25.0% ~ −47.2%</td><td>1–5 QPS 全线领先</td></tr>
+<tr><td>vs BI-SD</td><td>1 QPS +8.7%；2–5 QPS −12.7% ~ −78.9%</td><td>1 QPS +7.8%；2–5 QPS −13.9% ~ −48.1%</td><td>3 QPS 差距最大（−78.9%）</td></tr>
+<tr><td>vs ND-SD</td><td>3–5 QPS 更低</td><td>3–5 QPS −21.0% ~ −33.2%</td><td>低载时 ND-SD 更快</td></tr>
+</table>
+<p>按批大小看吞吐：对 CoRun 最高 1.47×（B=32），到 B=112 优势消失、B=128 反超——批接近满容量时 padding 没了，投机机会也跟着没了。对 BI-SD 在 B=80 达 1.70×，B=128 仍有 1.35×——固定 shape 的目标前向比批不变核的代价曲线平缓得多。</p>
+<h3>收益从哪来</h3>
+<p>3 QPS 下拆账：总前向执行时间比 CoRun 多 26.6%，但目标模型计算只多 5.4%——增量主要在草稿、状态管理和运行时开销。换来的是每次前向迭代提交 1.94× 的 token，解码效率（每毫秒前向提交 token 数）净赚 1.53×。</p>
+<h3>消融：分配比填满更重要</h3>
+<p>同预算同 K<sub>max</sub>=3 下比三种策略：Static-K（有 padding 就全填 K=3）、Dynamic-K Uniform（均匀分）、本文（接受率+开销驱动）。1–2 QPS 三者接近（本文还略亏）；3 QPS 自适应策略都降约 11%；<strong>4–5 QPS 本文降 33.9–35.2%，均匀分配只有 10.3–14.0%</strong>——padding 越稀缺，按预期收益选择性分配的优势越大。</p>
+<h3>可复现性验证</h3>
+<p>批大小 1–50、单提示与混合前缀两组测试各产出 1,275 条响应，token ID 零失配；192 对响应、7,278 个对齐输出位置上，选中 token 对数概率的最大绝对差为 0。</p>
+<div class="warn">适用边界：①收益依赖 padding 存量——批长期打满 M 时退回 CoRun，消融里 B=128 已见反超；②接受率预测器在低载时是纯开销（1 QPS 输给 BI-SD 和 ND-SD）；③可复现性结论限于评测过的配置，作者明确不外推未测试场景；④草稿模型是 EAGLE3，逐 token 串行起草，换并行草稿器可能改变 D 的最优值。</div>
+</section>
+
+<section>
+<h2>5. 与我们方向的关联</h2>
+<p>这篇是投机解码盯守里少见的「serving 系统侧」论文：它不提新草稿模型、不提新接受规则，贡献全在<strong>预算约束下的验证位分配</strong>——把「投机深度/长度自适应」这条线（DISCO、AdaEDL、SpecDec++）和「确定性 serving」这条线（CoRun、批不变核）接在一起，接点是 padding 派生的共享预算。</p>
+<p>方法论上值得记的是它的<strong>成本感知规划</strong>：ΔĜ &gt; λ·ΔT̂ 这个扩展判据，本质是把「多投机一步」当成一个吞吐口径下的机会成本问题，和 TETRIS 的批投机草稿选择、TurboSpec 的闭环控制是同一族。如果后续做 serving 侧的实验，这篇的「固定执行容量 + 动态分配」框架和它的消融设计（Static-K / Uniform / 收益驱动三档）可以直接借来当实验骨架。</p>
+<p>另外它和 LuckySpec 那篇正好互补：LuckySpec 在 MoE 上回答「验证窗口开多大，专家并集的账单会吃掉收益」，这篇在确定性 serving 上回答「padding 预算怎么分，草稿深度走多深」——两边都在说同一件事：<strong>投机解码的收益上限由验证侧的资源账单决定，而不是由草稿质量单独决定</strong>。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2612.31105v1（2026-12-18）原文；数字引自论文摘要、图 1–9、表 1 及正文。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
