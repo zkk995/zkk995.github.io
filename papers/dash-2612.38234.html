@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DASH 论文解读：混合模型的草稿器，终于会读循环状态了</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto;text-align:center}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">块草稿器</span><span class="tag">混合架构</span><span class="tag">GDN 线性注意力</span><span class="tag">Qwen3.8-27B</span>
+<h1>DASH 论文解读：混合模型的草稿器，终于会读循环状态了</h1>
+<p class="meta">DASH: Drafting from Activations and State of Hybrids<br>Wentao Lu · Li Wan · Jesse Clark（Celeris）· <a href="https://arxiv.org/abs/2612.38234" target="_blank" rel="noopener">arXiv:2612.38234</a> v1 2026-12-23（cs.LG）</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>块草稿器（DFlash2 一族）靠读目标模型的隐表示来起草，这个设计默认目标是纯注意力模型。但 Qwen3.8-27B 这类混合架构 64 层里有 48 层是 GDN 线性注意力——上下文的大头存在固定大小的循环状态里，隐表示根本看不到。DASH 的核心就一招：<strong>让草稿器直接读目标的 GDN 循环状态</strong>，再叠三个小件（共享权重的第二遍起草、低秩 logit 修正、被拒位置的隐表示带入下一轮），候选按学习到的选择器排成树验证。Qwen3.8-27B 上蒸馏 2.6M 行、5.85B token，14 项 benchmark 全领先：每轮平均接受 7.07 token，对已发布的 DFlash2 是 1.62 倍（4.37）；thinking 开着也有 1.51 倍。所有输出逐 token 对过目标模型的贪心解码，无损。</div>
+
+<section>
+<h2>1. 背景：混合架构把草稿器的"眼睛"蒙上了一半</h2>
+<p>投机解码的收益由两个量决定：每轮验证接受多少草稿 token（τ），草稿器本身多便宜。近年最强的草稿器是块草稿器：DFlash2 用一个 5 层小模型并行起草 16 个位置，条件是目标模型若干层抽出的<strong>隐表示</strong>。这个条件化隐含一个假设——隐表示加注意力缓存，就是目标模型对上下文的全部记忆。</p>
+<p>混合架构打破了这个假设。Qwen3.8-27B 每 4 层里 3 层是 Gated DeltaNet（GDN）：GDN 层不存过去的 token，而是把上下文压进一个固定大小的循环状态 S（每个 value 头一个 128×128 矩阵，fp32），每来一个 token 就更新一次。也就是说，<strong>目标模型 3/4 的层把上下文记忆存在循环状态里，而隐表示草稿器对此一无所知</strong>。混合架构正在变多（长上下文 serving 的常见选择），这个盲区只会越来越大。</p>
+<p>DASH 从 DFlash2 的块草稿器出发，加了四个部件，每个部件都以零初始化进入——加上它的那一刻，草稿器输出不变，训练从"什么都没变"平滑长出新能力。</p>
+</section>
+
+<section>
+<h2>2. 方法：一个状态读，三个小件</h2>
+<h3>状态读：借 GDN 自己的算子，换一个问法</h3>
+<p>核心部件。草稿器的第 2–5 层各读一个目标 GDN 层的循环状态（深度 9、25、41、57，贯穿目标模型）。读法很巧：GDN 自己的输出就是 o = S<sup>⊤</sup>q——用学到的查询去线性读状态。状态读复用同一个算子，只是<strong>查询改从草稿器正在起草的隐表示来</strong>，而不是目标模型正在处理的 token：</p>
+<div class="formula">q<sub>t</sub> = normalise(W<sub>q</sub>h<sub>t</sub>)，&nbsp;&nbsp;o<sub>t</sub> = S<sup>⊤</sup>q<sub>t</sub>，&nbsp;&nbsp;out<sub>t</sub> = W<sub>o</sub>·RMSNorm(o<sub>t</sub>)</div>
+<p>结果加进残差流。S 是已提交前缀之后的状态，块内所有槽位读同一份；每个读头 41.9M 参数，四个共 167.8M，W<sub>o</sub> 零初始化。成本是每头每槽一次小矩阵乘，与上下文长度无关。</p>
+<h3>第二遍起草：非因果并行的补丁</h3>
+<p>块草稿一次前向起草 15 个槽位，但槽位之间互相看不见对方选了什么。DASH 用<strong>同一套权重</strong>跑两遍：第二遍的输入是第一遍输入加上第一遍最优 token 的嵌入投影（P<sub>2</sub> 零初始化，26.2M）。上下文读（隐表示+状态）每轮只算一次，两遍共享。</p>
+<h3>低秩 refiner：从 xPress 借来的 logit 修正</h3>
+<p>对第二遍的 logits 做秩 256 的因果修正：每个槽位由自身隐状态、块均值隐状态和前一槽起草 token 的嵌入组成码，沿块用严格下三角矩阵混合，过一个小 MLP 后加回 logits。5.8M 参数。</p>
+<h3>被拒位置带入下一轮：白捡的上下文</h3>
+<p>验证前向本来就会算出被拒位置的隐表示，普通做法直接扔掉。DASH 把它们过一遍融合读投影、加一个学到的标记向量，放进下一块的注意力上下文（carryover drafting 思想）。标记零初始化，只加 5,120 参数，不花目标模型额外算力。</p>
+<h3>树验证：16 个节点怎么花</h3>
+<p>验证前向的预算是 16 个位置（锚点 + 15 个候选节点）。链式解码把 15 个全押在一条路上；DASH 按选择器给出的路径概率<strong>最优优先</strong>地建树：链节点之外，每个槽位放选择器的第 2–4 候选做兄弟，每个兄弟可挂一个子节点，最多偏离链两层。目标模型一次前向带树注意力掩码验证整棵树，接受与贪心解码一致的最长路径。</p>
+<p>混合目标上验证有个额外麻烦：GDN 状态<strong>不能像 KV 缓存那样裁回去</strong>。DASH 的做法是验证前保存 GDN 和卷积状态、接受后恢复、重跑已提交 token；树上每个分支复制一份状态。无论哪种循环，提交的输出都严格等于目标模型自己的贪心解码——论文对每一次输出都逐 token 核对过。</p>
+</section>
+
+<section>
+<h2>3. 训练：三段温启动，每段只长一个新部件</h2>
+<p>蒸馏目标自己的贪心续写：每条提示用 thinking 关/开两种模式各生成一次（温度 0，bf16），草稿器学匹配目标模型的下一 token 分布（取 top-64 重归一化做交叉熵，教师在线同步跑）。槽位按 e<sup>−k/7</sup> 加权——块从左往右接受，前面的槽位更金贵。</p>
+<table>
+<tr><th>数据集</th><th>内容</th><th>行数</th><th>token</th></tr>
+<tr><td>Short</td><td>math / chat / code 提示</td><td>84.4 万</td><td>6.8 亿</td></tr>
+<tr><td>Short 扩展</td><td>math / chat / code 提示</td><td>130 万</td><td>14.0 亿</td></tr>
+<tr><td>Long</td><td>2k–16k 长文档提示</td><td>36.6 万</td><td>23.5 亿</td></tr>
+<tr><td>Long 16k 填充</td><td>16k 提示</td><td>8.8 万</td><td>14.3 亿</td></tr>
+<tr><td class="hl">合计</td><td class="hl">每条提示两种模式</td><td class="hl">259.8 万行</td><td class="hl">58.5 亿</td></tr>
+</table>
+<p>训练分三段温启动，每段的新部件零初始化进入：</p>
+<ol>
+<li><strong>FT27</strong>：已发布的 DFlash2 草稿器从块 8 微调到块 16（1 万条提示，1,899 步）；</li>
+<li><strong>V1</strong>：FT27 + 状态读（119 万行，9,321 步）；</li>
+<li><strong>DASH</strong>：V1 + 第二遍起草 + refiner + carry（全量池，19,730 步）。</li>
+</ol>
+<p>优化器 Muon（矩阵）+ AdamW（一维参数与选择码本），目标模型的嵌入和输出头全程冻结。8 张 H200 一个节点，每步 128 条序列。最终草稿器 21.2 亿参数，对 DFlash2 的 19.2 亿——多了约 2 亿，其中状态读占大头。</p>
+<p>消融里温启动的价值很直白：同规模从头训，6,000 步只到 FT27 接受率的 0.744（thinking off）/ 0.716（on），差距集中在头三个槽位。</p>
+</section>
+
+<section>
+<h2>4. 实验：14 项全领先，但账要拆开算</h2>
+<h3>主结果（MACRO-14，thinking off）</h3>
+<table>
+<tr><th>基准</th><th>DASH</th><th>DFlash2</th><th>倍数</th></tr>
+<tr><td>MATH-500</td><td class="hl">9.28</td><td>5.47</td><td>1.70×</td></tr>
+<tr><td>HumanEval</td><td class="hl">9.23</td><td>5.32</td><td>1.74×</td></tr>
+<tr><td>GSM8K</td><td class="hl">8.97</td><td>5.41</td><td>1.66×</td></tr>
+<tr><td>SWE-bench</td><td class="hl">5.08</td><td>3.35</td><td>1.51×</td></tr>
+<tr><td>MT-Bench</td><td class="hl">3.93</td><td>2.59</td><td>1.52×</td></tr>
+<tr><td class="hl">14 项平均</td><td class="hl">7.07</td><td class="hl">4.37</td><td class="hl">1.62×</td></tr>
+</table>
+<p>14 项基准（数学 5 项、代码 5 项、工具 BFCL、聊天 3 项）全部领先，所有置信区间远离零；倍数从 1.51×（Arena-Hard v2）到 1.74×（HumanEval）。thinking 开着时两边接受长度都缩水（DASH 6.36→4.58，DFlash2 3.95→3.03），但倍数只从 1.61× 降到 1.51×——<strong>领先是结构性的，不靠 thinking 模式讨便宜</strong>。无损性方面，全部运行只有 3 条输出被扣下（都是 bf16 近并列的数值平局），没有一条是 DASH 的。</p>
+<h3>同环对比：草稿器和循环的账分开算</h3>
+<p>7.07 对 4.37 的对比同时换了两样东西：草稿器和解码循环（DFlash2 自己的循环是块 8 的链）。把 DFlash2 架构放进 DASH 的树循环、用同样的数据微调（FT27），它在 14 项上仍然全输给 DASH，平均差 0.62 token/轮；再加状态读（V1）仍差 0.54。也就是说<strong>大部分差距来自循环和训练，DASH 的四个新部件再叠加 0.24–0.62 token（6–11%）</strong>。这个拆账很诚实——方法论文里少见的自我设限。</p>
+<h3>对 Uno：thinking 关全赢，开打平</h3>
+<p>Uno 是另一路：不给目标配草稿器，而是在目标内部加低秩第二权重集直接起草。thinking off 时 DASH 在 8 项上全赢（合并 +0.93 token/轮）；thinking on 时合并打平（−0.01 [−0.09, 0.06]），数学和代码 DASH 略胜，聊天互有胜负。</p>
+<h3>serving 吞吐：接受率涨 62%，吞吐只涨 3.6%</h3>
+<p>接受率不等于吞吐——DASH 的草稿器更大、树验证更贵。集成进 vLLM 0.28，batch 1 单卡 H200：264.6 对 255.4 token/s，<strong>只快 3.6%</strong>；移植到 SGLang 0.5.23 快 9.3%（266.4 对 243.6）。论文没有回避这个落差，但也没有解释 62% 的接受率增益为什么缩水成 3.6%——草稿器变大的开销、树验证的状态复制、每轮两遍起草，账单都记在这里。</p>
+<h3>消融：树值 13%，carry 值 5%</h3>
+<p>把树换回选择器排序的链（同一草稿器），合并接受率掉 0.72 token/轮（13%）；关掉 carry 掉 0.30（5%），八项基准上各自全胜。</p>
+<div class="warn">适用边界：①吞吐增益远小于接受率增益（vLLM 上 3.6%），树验证和更大草稿器的开销真实存在；②对 Uno 在 thinking on 时只是打平，聊天类任务领先最小（1.45–1.57×）；③结论绑定 Qwen3.8-27B 一个目标模型，GDN 状态读的通用性未经第二架构验证；④树验证要求每个分支复制 GDN 状态，长上下文下状态内存开销随分支数增长；⑤训练需要在线教师（目标模型同卡跑），复现成本不低。</div>
+</section>
+
+<section>
+<h2>5. 与我们方向的关联</h2>
+<p>这篇补上了投机解码盯守里一块明确的空缺：此前看的草稿器（EAGLE 族、DFlash2、LuckySpec、SpecPilot）全是给纯注意力目标设计的，混合架构一直只有 serving 运行时层面的工作（SpecLA、TreeWY）在处理状态。DASH 的立场很干脆——<strong>混合目标的信息大头在循环状态里，草稿器不读它就是自废武功</strong>，而读法几乎是免费的：借 GDN 自己的 o = S<sup>⊤</sup>q，只换查询来源。</p>
+<p>方法论上值得记的是它的<strong>零初始化增量式生长</strong>：四个部件全部零初始化进入，每个都保证"加上去的那一刻行为不变"，训练分三段温启动。这和消融一起构成了一个可复用的实验骨架——每加一个部件都能干净地归因，同环对比（FT27/V1 vs DASH）进一步把"架构贡献"和"循环+训练贡献"拆开。这套归因纪律比 1.62× 这个数字本身更值得抄。</p>
+<p>另外它和 Padding-Aware 那篇正好从两头逼近同一个问题：那篇问"验证预算怎么分"，这篇问"草稿器读什么"。两篇合起来指向同一个判断——<strong>块草稿器的下一个增长点不在草稿器本身，而在它和目标模型状态、验证预算的接口上</strong>。如果第五篇的 MoE 压缩线之后要碰 serving，混合架构草稿器的状态读是个现成的接口层。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2612.38234v1（2026-12-23）原文；数字引自论文摘要、图 1–3、表 1–6 及正文。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
