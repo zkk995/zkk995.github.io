@@ -1,6 +1,12 @@
 {
-  "updated": "2026-12-25",
+  "updated": "2026-12-29",
   "papers": [
+    {
+      "file": "papers/dspine2-2612.42290.html",
+      "title": "DSpine2 论文解读：混合模型的草稿器，两条记忆路都读、块内传原生 token",
+      "arxiv": "2612.42290",
+      "date": "2026-12-29T23:08:27+08:00"
+    },
     {
       "file": "papers/dash-2612.38234.html",
       "title": "DASH 论文解读：混合模型的草稿器，终于会读循环状态了",
