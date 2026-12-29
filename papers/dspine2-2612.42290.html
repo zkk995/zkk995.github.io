@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSpine2 论文解读：混合模型的草稿器，两条记忆路都读、块内传原生 token</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto;text-align:center}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+math{max-width:100%;overflow-x:auto}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">并行块草稿器</span><span class="tag">混合架构</span><span class="tag">GDN 线性状态</span><span class="tag">因果干预诊断</span><span class="tag">腾讯</span>
+<h1>DSpine2 论文解读：混合模型的草稿器，两条记忆路都读、块内传原生 token</h1>
+<p class="meta">DSpine2: Scaling Speculative Decoding with Hybrid Linear-Sparse Context and Layer-Wise Propagation<br>Tencent · 上海交大（30 余人团队）· <a href="https://arxiv.org/abs/2612.42290" target="_blank" rel="noopener">arXiv:2612.42290</a> v1 2026-12-25（cs.CL）· 代码 <a href="https://github.com/Tencent/AngelSpec" target="_blank" rel="noopener">Tencent/AngelSpec</a></p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>混合架构（GDN 线性注意力＋稀疏/窗口注意力）上做并行块草稿，现有两条路各有死穴——SWA 草稿缓存在 2K 窗口外接受率掉 40% 以上，只共享目标注意力缓存的草稿器又读不到目标线性状态里刚写入的「查询已解析」表示。DSpine2 用三组冻结权重的因果干预实验先把「什么信息存在哪」钉死（远距离检索走注意力 KV、锚点前 8 个 token 内的查询解析走线性状态），再据此设计<strong>双路径记忆</strong>（下层只读共享注意力缓存，上层并行推进目标线性状态，闭式 WY 续推零草稿缓存）和 <strong>Token Spine</strong>（把 DSpine1 的 FFN 后低秩码桥换成 FFN 前的原生嵌入空间稀疏 token 期望）。三个混合骨干 24/24 基准全第一，SGLang 端到端最高 3.65×，草稿缓存从 20.7 GiB 压到平坦的 1.07 GiB；261B token 扩训再抬 11.6%。诊断方法论和 SpecDiag 归因框架比数字更值得抄。</div>
+
+<section>
+<h2>1. 背景：混合架构把并行块草稿逼到两条死路上</h2>
+<p>块草稿器（DFlash2 一族）一次前向并行起草整块位置，是当前最强的无损投机解码路线。但新一代混合骨干——Qwen4-35B-A3B（30 层 GDN＋10 层 QSA 稀疏注意力）、Qwen3.5-9B（24 GDN＋8 GQA）、GLM-5.3-Flash（34 KDA＋11 DSA-MLA）——把序列记忆拆成了<strong>注意力 KV 缓存＋固定大小循环线性状态</strong>两半，现有草稿器在这上面撞上两个根本限制：</p>
+<ul>
+<li><strong>前缀记忆访问</strong>：给草稿器配独立 SWA 缓存（DSpark/DFlash2 路线）要花每请求内存和带宽，把 PD 分离和 agentic KV 复用搞复杂——prefill 侧只填目标状态时，草稿缓存到解码时是空的，要么补一次草稿侧 prefill 要么跨节点搬 KV。更致命的是，相关上下文一出 2K 窗口，SWA 草稿器在「上下文可检索 token」（仓库标识符、API 签名、引用段落）上接受率掉 40% 以上。反过来，只共享目标注意力缓存（DFly2 路线）虽然 PD 无状态，但完全没读目标 GDN/KDA 状态。</li>
+<li><strong>块内 token 协调</strong>：并行起草时下游槽位不知道前面的槽位押了哪个词，概率质量散掉。DSpine1 把消息传递搬进主干每一层，但走的是每层 FFN 之后的 512 维低秩码瓶颈——离散 token 身份被压糊了，高容量 FFN 没法非线性地整合前面的词汇选择。</li>
+</ul>
+</section>
+
+<section>
+<h2>2. 先诊断后设计：三组干预实验钉死「什么信息存在哪」</h2>
+<p>这篇论文最值钱的部分不是架构，是第 2.2 节的诊断。在冻结的 Qwen4-35B-A3B 上构造配对查询提示（R201 = yellow vs R201 = amber，查询后缀和锚点完全相同），分别对两条记忆路径做替换干预：</p>
+<ul>
+<li><strong>远端记录换内容</strong>（2K token 之外）：只动共享 QSA 缓存里那条记录的 KV，草稿首槽偏好移动 1.00 logits；动上层 GDN 只移 0.01——<strong>远距离检索的证据走注意力 KV</strong>。</li>
+<li><strong>查询段换递推输入</strong>：只动目标处理最后查询时写入 GDN 状态的递推输入（key/value/decay/write gate），重放递推到锚点前，草稿偏好移动 4.89 logits（QSA 只有 0.29），且在 5K 检索距离内不变——<strong>查询已解析的表示走线性状态，且集中在锚点前</strong>。</li>
+<li><strong>写入抑制</strong>：对自然 6K 文本抑制前缀 value 写入，GDN 损失敏感度集中在锚点前 8 个 token（+0.13 nats/token），更远处接近零。</li>
+<li><strong>状态恢复</strong>：在固定验证边界恢复历史锚点前 GDN 状态（对照置零），832 轮重放中多槽存活率提升最多 3.7 个百分点，轮均匹配 token 4.13→4.32（+0.19）。</li>
+</ul>
+<p>这是一个干净的双重分离：<strong>共享注意力 KV 提供远处源 token 的直接查表，上层循环线性状态携带锚点前局部写入的、依赖查询的摘要</strong>。只读任何一边都丢一半证据——双路径记忆不是拍脑袋，是这三组实验直接推出来的。</p>
+</section>
+
+<section>
+<h2>3. 方法：双路径记忆、Token Spine、融合读出</h2>
+<h3>双路径记忆：下层读缓存，上层并行推进线性状态</h3>
+<p>主干下层只读共享目标注意力缓存（QSA/GQA/DSA-MLA 原位读，零草稿缓存）；上层两条路一起读，线性状态路用边界对齐因果滤波（把目标最后 3 个同文档锚点前状态拼到 7 个草稿状态前，过四头因果卷积＋SiLU＋逐头 ℓ2 归一化）对齐后，用 compact-WY delta 规则<strong>并行</strong>推进目标状态：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msup><mtext>  </mtext><mo>←</mo><mtext>  </mtext><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msup><mo>+</mo><msub><mrow><mi mathvariant="normal">A</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">n</mi></mrow><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">h</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">r</mi><mi mathvariant="normal">e</mi><mi mathvariant="normal">d</mi></mrow></msub><mtext> ⁣</mtext><mrow><mo fence="true">(</mo><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msup><mo separator="true">,</mo><mtext> </mtext><msub><mi>M</mi><mrow><mi mathvariant="normal">k</mi><mi mathvariant="normal">v</mi></mrow></msub><mo fence="true">)</mo></mrow><mtext>  </mtext><mo>+</mo><mtext>  </mtext><msup><mi>γ</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msup><mo>⊙</mo><msub><mrow><mi mathvariant="normal">L</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">S</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">e</mi></mrow><mrow><mi mathvariant="normal">W</mi><mi mathvariant="normal">Y</mi></mrow></msub><mtext> ⁣</mtext><mrow><mo fence="true">(</mo><mrow><mi mathvariant="normal">S</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">L</mi><mi mathvariant="normal">U</mi></mrow><mo stretchy="false">(</mo><msub><mrow><mi mathvariant="normal">C</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">n</mi><mi mathvariant="normal">v</mi></mrow><mn>4</mn></msub><mo stretchy="false">(</mo><msup><mi>h</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msup><mo stretchy="false">)</mo><mo stretchy="false">)</mo><mo separator="true">,</mo><mtext>  </mtext><msubsup><mi>S</mi><mrow><mi>a</mi><mo>−</mo><mn>1</mn></mrow><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msubsup><mo fence="true">)</mo></mrow></mrow><annotation encoding="application/x-tex">h^{(\ell)} \;\leftarrow\; h^{(\ell)} + \mathrm{Attn}_{\mathrm{shared}}\!\left(h^{(\ell)},\, M_{\mathrm{kv}}\right) \;+\; \gamma^{(\ell)} \odot \mathrm{LinState}_{\mathrm{WY}}\!\left(\mathrm{SiLU}(\mathrm{Conv}_4(h^{(\ell)})),\; S^{(\ell)}_{a-1}\right)</annotation></semantics></math></div>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msub><mi>S</mi><mrow><mi>a</mi><mo>+</mo><mi>i</mi></mrow></msub><mtext>  </mtext><mo>=</mo><mtext>  </mtext><msup><mi>e</mi><msub><mi>g</mi><mi>i</mi></msub></msup><mrow><mo fence="true">(</mo><mi>I</mi><mo>−</mo><msub><mi>β</mi><mi>i</mi></msub><msub><mover accent="true"><mi>k</mi><mo>~</mo></mover><mi>i</mi></msub><msubsup><mover accent="true"><mi>k</mi><mo>~</mo></mover><mi>i</mi><mi mathvariant="normal">⊤</mi></msubsup><mo fence="true">)</mo></mrow><msub><mi>S</mi><mrow><mi>a</mi><mo>+</mo><mi>i</mi><mo>−</mo><mn>1</mn></mrow></msub><mtext>  </mtext><mo>+</mo><mtext>  </mtext><msub><mi>β</mi><mi>i</mi></msub><msub><mover accent="true"><mi>k</mi><mo>~</mo></mover><mi>i</mi></msub><msubsup><mi>v</mi><mi>i</mi><mi mathvariant="normal">⊤</mi></msubsup></mrow><annotation encoding="application/x-tex">S_{a+i} \;=\; e^{g_i}\left(I - \beta_i \tilde{k}_i \tilde{k}_i^{\top}\right) S_{a+i-1} \;+\; \beta_i \tilde{k}_i v_i^{\top}</annotation></semantics></math></div>
+<p>并行推进的关键是块内 7×7 严格下三角重叠矩阵 L 幂零（L⁷=0），逆可以闭式展开成三个因子的乘积，四次 7×7 矩阵乘算完——不用串行展开七步：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><mo stretchy="false">(</mo><mi>I</mi><mo>+</mo><mi>L</mi><msup><mo stretchy="false">)</mo><mrow><mo>−</mo><mn>1</mn></mrow></msup><mtext>  </mtext><mo>=</mo><mtext>  </mtext><mo stretchy="false">(</mo><mi>I</mi><mo>−</mo><mi>L</mi><mo stretchy="false">)</mo><mrow><mo fence="true">(</mo><mi>I</mi><mo>+</mo><msup><mi>L</mi><mn>2</mn></msup><mo fence="true">)</mo></mrow><mrow><mo fence="true">(</mo><mi>I</mi><mo>+</mo><msup><mi>L</mi><mn>4</mn></msup><mo fence="true">)</mo></mrow><mo separator="true">,</mo><mspace width="2em"/><msup><mi>L</mi><mn>7</mn></msup><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">(I+L)^{-1} \;=\; (I-L)\left(I+L^{2}\right)\left(I+L^{4}\right), \qquad L^{7}=0</annotation></semantics></math></div>
+<p class="note">这是给数值代数读者的彩蛋：WY 表示（Schreiber–Van Loan 1989）＋幂零性给出精确的块逆展开，和目标侧 TreeWY 的树形 WY 验证互补。整条路没有任何近似。</p>
+<h3>Token Spine：FFN 前的原生嵌入空间稀疏传 token</h3>
+<p>只放在主干最上两层、FFN 之前。发送行把归一化后注意力状态过低秩 SiLU 投影，给静态 8,192 token 高频短list打分，留 top-16 重新归一化，在<strong>目标原生嵌入空间</strong>形成移位软 token 期望；8 头 7×7 因果 ALiBi 交叉注意力聚合成 RMS 缩放残差直接加进 FFN 前状态：</p>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msubsup><mi>h</mi><mrow><mtext>pre-FFN</mtext><mo separator="true">,</mo><mi>i</mi></mrow><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msubsup><mtext>  </mtext><mo>=</mo><mtext>  </mtext><msubsup><mi>h</mi><mi>i</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msubsup><mtext>  </mtext><mo>+</mo><mtext>  </mtext><msub><mi>α</mi><mi mathvariant="normal">ℓ</mi></msub><mtext> </mtext><mrow><mi mathvariant="normal">R</mi><mi mathvariant="normal">M</mi><mi mathvariant="normal">S</mi></mrow><mtext> ⁣</mtext><mrow><mo fence="true">(</mo><msubsup><mi>h</mi><mi>i</mi><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msubsup><mo fence="true">)</mo></mrow><msub><mi>W</mi><mrow><mi mathvariant="normal">s</mi><mi mathvariant="normal">p</mi></mrow></msub><mtext>  </mtext><msub><mrow><mi mathvariant="normal">C</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">u</mi><mi mathvariant="normal">s</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">l</mi><mi mathvariant="normal">A</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">n</mi></mrow><mrow><mn>7</mn><mo>×</mo><mn>7</mn></mrow></msub><mtext> ⁣</mtext><mrow><mo fence="true">(</mo><msubsup><mover accent="true"><mi>h</mi><mo>ˉ</mo></mover><mrow><mn>0</mn><mo>:</mo><mi>i</mi></mrow><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msubsup><mo separator="true">,</mo><mtext>  </mtext><msubsup><mover accent="true"><mi>e</mi><mo>^</mo></mover><mrow><mn>0</mn><mo>:</mo><mi>i</mi></mrow><mrow><mo stretchy="false">(</mo><mi mathvariant="normal">ℓ</mi><mo stretchy="false">)</mo></mrow></msubsup><mo fence="true">)</mo></mrow></mrow><annotation encoding="application/x-tex">h^{(\ell)}_{\text{pre-FFN},i} \;=\; h^{(\ell)}_i \;+\; \alpha_{\ell}\, \mathrm{RMS}\!\left(h^{(\ell)}_i\right) W_{\mathrm{sp}}\; \mathrm{CausalAttn}_{7\times 7}\!\left(\bar{h}^{(\ell)}_{0:i},\; \hat{e}^{(\ell)}_{0:i}\right)</annotation></semantics></math></div>
+<p>对比 DSpine1 的 FFN 后低秩码：token 身份不再被瓶颈压糊，高容量 FFN 能非线性整合前驱词汇承诺；对比全词表软嵌入平均：8,192 路稠密矩阵乘换成 16 token 的 gather。</p>
+<h3>融合读出：一次并行投影＋逐槽一跳精修</h3>
+<div class="formula"><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><semantics><mrow><msubsup><mover accent="true"><mi>h</mi><mo>~</mo></mover><mi>i</mi><mrow><mo stretchy="false">(</mo><mi>L</mi><mo stretchy="false">)</mo></mrow></msubsup><mo>=</mo><msubsup><mi>h</mi><mrow><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow><mo separator="true">,</mo><mi>i</mi></mrow><mrow><mo stretchy="false">(</mo><mi>L</mi><mo stretchy="false">)</mo></mrow></msubsup><mo>+</mo><msub><mi>W</mi><mrow><mi mathvariant="normal">d</mi><mi mathvariant="normal">o</mi><mi mathvariant="normal">w</mi><mi mathvariant="normal">n</mi></mrow></msub><mtext> </mtext><mrow><mi mathvariant="normal">S</mi><mi mathvariant="normal">i</mi><mi mathvariant="normal">L</mi><mi mathvariant="normal">U</mi></mrow><mtext> ⁣</mtext><mrow><mo fence="true">(</mo><msub><mi>W</mi><mrow><mi mathvariant="normal">g</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">t</mi><mi mathvariant="normal">e</mi></mrow></msub><mo stretchy="false">[</mo><msubsup><mover accent="true"><mi>h</mi><mo>ˉ</mo></mover><mrow><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow><mo separator="true">,</mo><mi>i</mi></mrow><mrow><mo stretchy="false">(</mo><mi>L</mi><mo stretchy="false">)</mo></mrow></msubsup><mo separator="true">;</mo><mtext> </mtext><mover accent="true"><mi>e</mi><mo>ˉ</mo></mover><mo stretchy="false">(</mo><msub><mi>y</mi><mi>i</mi></msub><mo stretchy="false">)</mo><mo stretchy="false">]</mo><mo>⊙</mo><msub><mi>W</mi><mrow><mi mathvariant="normal">u</mi><mi mathvariant="normal">p</mi></mrow></msub><mo stretchy="false">[</mo><msubsup><mover accent="true"><mi>h</mi><mo>ˉ</mo></mover><mrow><mrow><mi mathvariant="normal">r</mi><mi mathvariant="normal">a</mi><mi mathvariant="normal">w</mi></mrow><mo separator="true">,</mo><mi>i</mi></mrow><mrow><mo stretchy="false">(</mo><mi>L</mi><mo stretchy="false">)</mo></mrow></msubsup><mo separator="true">;</mo><mtext> </mtext><mover accent="true"><mi>e</mi><mo>ˉ</mo></mover><mo stretchy="false">(</mo><msub><mi>y</mi><mi>i</mi></msub><mo stretchy="false">)</mo><mo stretchy="false">]</mo><mo fence="true">)</mo></mrow><mo separator="true">,</mo><mspace width="2em"/><msub><mi mathvariant="normal">ℓ</mi><mrow><mi>i</mi><mo>+</mo><mn>1</mn></mrow></msub><mo stretchy="false">(</mo><mi>v</mi><mo stretchy="false">)</mo><mo>=</mo><msub><mi>w</mi><mrow><mi mathvariant="normal">l</mi><mi mathvariant="normal">m</mi></mrow></msub><mo stretchy="false">(</mo><mi>v</mi><msup><mo stretchy="false">)</mo><mi mathvariant="normal">⊤</mi></msup><msubsup><mover accent="true"><mi>h</mi><mo>~</mo></mover><mi>i</mi><mrow><mo stretchy="false">(</mo><mi>L</mi><mo stretchy="false">)</mo></mrow></msubsup></mrow><annotation encoding="application/x-tex">\tilde{h}^{(L)}_i = h^{(L)}_{\mathrm{raw},i} + W_{\mathrm{down}}\, \mathrm{SiLU}\!\left(W_{\mathrm{gate}}[\bar{h}^{(L)}_{\mathrm{raw},i};\, \bar{e}(y_i)] \odot W_{\mathrm{up}}[\bar{h}^{(L)}_{\mathrm{raw},i};\, \bar{e}(y_i)]\right), \qquad \ell_{i+1}(v) = w_{\mathrm{lm}}(v)^{\top} \tilde{h}^{(L)}_i</annotation></semantics></math></div>
+<p>七行状态一次并行投影过冻结 W<sub>lm</sub> 取 Top-1024 候选短名单，然后按已选前驱的嵌入做一跳 SwiGLU 精修重打分。训练时教师前驱已知、整块一次并行前向；serving 时并行主干＋7 个轻量一跳更新全部装进一个静态 CUDA 图——训练和推理逐位置严格一致。</p>
+<p>块大小 B=7（混合骨干）/ B=8（DeepSeek-V4.1-Flash），共享目标冻结的嵌入矩阵 E 和输出头 W<sub>lm</sub>，无词表复制。草稿器参数 561M（Qwen4）到 2,035M（GLM-5.3-Flash）。</p>
+</section>
+
+<section>
+<h2>4. 训练：受控五轮＋261B token 两阶段扩训</h2>
+<p><strong>受控对比</strong>：每个目标 1.26M 条 on-policy 轨迹（32K 上下文，约 2/3 带推理痕迹），五个 epoch，每 epoch 8.4–11.3B token；所有基线同数据同主干宽度同种子。目标函数是 DPaCE-0.5（0.10 交叉熵＋0.90 ℓ1 概率匹配，按分离梯度的累积重叠存活率加权，外加 0.05 前缀拒绝惩罚），再加两个 0.25 权重的辅助项：Token Spine 两跳上的前向 KL 蒸馏、直接打在原始主干 logits 上的全词表 DPaCE-0.5（保证单次并行投影的 Top-1024 短名单高召回）。</p>
+<p><strong>规模扩展</strong>：261.17B token、1,626 万条序列、128K 上下文的两阶段语料（86.2% 基础＋13.8% 退火，退火阶段把推理 token 占比从 24.1% 提到 55.0%），含多模态视觉语言轨迹；三个 pass 共 744B 训练 token。去污染用 SHA-256 提示摘要＋八基准 13-gram 索引，文本和多模态切分零重叠命中。</p>
+</section>
+
+<section>
+<h2>5. 实验：24/24 全胜，缓存平坦，归因拆得开</h2>
+<h3>受控主结果（Macro-8 贪心 MAL，五轮受控训练）</h3>
+<table>
+<tr><th>目标</th><th>DSpark</th><th>DFlash2</th><th>DSpine1</th><th>DFly2</th><th class="hl">DSpine2</th></tr>
+<tr><td>Qwen4-35B-A3B</td><td>3.15</td><td>3.25</td><td>3.71</td><td>3.82</td><td class="hl">4.25</td></tr>
+<tr><td>Qwen3.5-9B</td><td>4.00</td><td>4.17</td><td>4.13</td><td>4.34</td><td class="hl">4.95</td></tr>
+<tr><td>GLM-5.3-Flash</td><td>3.57</td><td>3.69</td><td>3.89</td><td>3.99</td><td class="hl">4.26</td></tr>
+</table>
+<p>三个骨干 × 八基准 = 24 组对比，贪心和采样下全部第一。Qwen3.5-9B 上还压过了带 6.5–20 GiB 专用草稿缓存的官方大语料 DFlash 草稿器（4.78–4.86）。</p>
+<h3>消融：三个部件各管一段</h3>
+<p>去掉线性状态路掉 0.04–0.13 MAL（稀疏注意力占比最高的 Qwen4 上掉最多）；去掉 Token Spine 掉 0.10–0.11；去掉融合读出的一跳精修掉 0.18–0.22（采样下最多 0.35）。等参数纯注意力对照（把参数挪去加宽 FFN）落后 0.14–0.25——增益来自双路径和 Token Spine，不是参数量。按槽位看，双路径在最前面的槽位提升最陡（查询解析特征直接锐化锚点邻位预测），Token Spine 和融合读出在深槽位复利，撑住第 7 槽的条件接受率。</p>
+<h3>Serving：接受率换成了吞吐，缓存换成了平坦</h3>
+<ul>
+<li>统一 SGLang 1.0.0 静态 CUDA 图基准：端到端 TPOT 加速最高 <strong>3.65×</strong>（Qwen3.5-9B，c=1，2K）；Qwen4 上 2K 3.15×、32K 2.80–3.12×，32K 比 DFlash2 快 0.6× 以上。</li>
+<li>内存是结构性优势：全注意力草稿器 128K 要 20.74 GiB，混合 SWA＋全注意力也要 4.99 GiB；DSpine2 原位读目标记忆，<strong>2K 到 128K 平坦的 1.07 GiB（BF16）/ 0.65 GiB（FP8）</strong>。PD 分离下解码 worker 拿到目标状态就能直接起草，不用草稿侧 prefill。</li>
+<li>Pass-1 Top-1024 短名单避免 DFly2 的七次串行全词表投影，单流草稿延迟降 2.0–2.6×；GLM-5.3-Flash 长上下文加速从 2.00× 提到 2.86×。</li>
+</ul>
+<h3>SpecDiag：把「为什么赢」拆到 token 级</h3>
+<p>3,300 条轨迹（3,000 文本 0–128K＋300 多模态）的四层归因框架：L0 运行时包络、L1 八个能力域、L2 输出通道＋<strong>四个 think 认知类别</strong>（Grounded Recall 42%、Trace 10%、Plan 5%、Pivot 43%）、L3 前缀检索距离＋七条优先级规则的首拒归因。三个发现：</p>
+<ul>
+<li><strong>SWA 断崖被定位</strong>：检索距离超过 2,048 token 后，三个 SWA-2K DFlash2 变体的上下文可检索 MAL 掉 41–48%；DSpine2 从 2K 到 128K 稳在 6.74–7.01 MAL，2K 外检索拒绝从每千 token 35.9 次砍到 3.6 次（−90%），而且没有 DMTP 那 5.0 GiB 线性增长的草稿缓存。</li>
+<li><strong>两个架构增益各对一类认知</strong>：Grounded Recall（逐字引用、核对约束）上双路径记忆把 MAL 抬到 5.08，比 B=7 DFlash2 高约一整个 token；而 Pivot（Wait/Actually 类中途转向）和 Plan（工具选择）上，DMTP 加一整层全注意力草稿 KV 几乎没用（2.97 vs 2.96）——中途转向靠的是块内词汇协调而不是远端复制，Token Spine＋融合读出把它抬到 3.32，多槽漂移拒绝从 123.7–135.2 降到 84.2 每千 token。</li>
+<li><strong>规模扩展不饱和</strong>：744B token 内固定锚点 Macro-8 从 4.97 单调爬到 5.30，端到端多轮 rollout 从 4.25 抬到 4.74（+11.6%，采样 +15.4%）。</li>
+</ul>
+<h3>迁移到纯注意力目标：DeepSeek-V4.1-Flash</h3>
+<p>γ 置零、共享稀疏 MLA 检索配 128 token 局部窗口，Token Spine 和融合读出原样保留。匹配 B=5 时 Balanced/Weighted 比 DSpark 高 10.9%/13.0%；放宽到 B=8 时 4.13 Balanced（+24.2–28.5%），第 8 槽条件接受率还有 82.3%（DSpark 第 5 槽已掉到 70.9%，五槽存活仅 21.5%）——块内 token 传播正是深槽位存活的关键。</p>
+<div class="warn">适用边界：①「最高 3.65×」是 Qwen3.5-9B 单流 2K 的最好档，32K 高并发下各目标在 2.3–3.1× 区间；②结论绑定腾讯自家的融合算子和 SGLang 1.0.0 运行时，vLLM 复现要等移植；③261B token 扩训是重投入，受控五轮的 4.25 才是架构净贡献；④多模态 VL 接受率（4.89）仍低于文本；⑤诊断和 SpecDiag 都在 Qwen4-35B-A3B 上做得最细，跨家族只做了迁移验证。</div>
+</section>
+
+<section>
+<h2>6. 与我们方向的关联</h2>
+<p><strong>诊断先于设计，是这篇最值得抄的纪律。</strong>先用三组冻结权重干预（远端换 KV、查询段换递推输入、抑制写入、恢复状态）把「什么信息存在哪」钉死，架构的每个部件都能指回一条实验证据。这套 prefix-swap＋write-suppression＋state-restoration 的三件套，比「加个模块涨点」的写法高一个层级——做子空间/流形方向的人对「先证明表示在哪、再设计读法」的叙事应该很亲切。</p>
+<p><strong>和 DASH（2612.38234）是同一判断的两条实现路。</strong>DASH 让草稿器用 GDN 自己的 o = S<sup>⊤</sup>q 算子读目标线性状态（查询来自草稿器隐表示）；DSpine2 更进一步，用闭式 WY 续推<strong>并行推进</strong>目标状态跨 7 个草稿槽位，还给出了幂零性的精确展开。两篇独立工作（Celeris vs 腾讯）在 12 月先后收敛到「线性状态携带查询已解析信息、草稿器不读就是自废武功」，这个结论现在可以当定论用了。分歧点也清楚：DASH 读状态不推进（块内共享同一份），DSpine2 推进（每槽一份更新）——后者多槽存活率明显更好，代价是要做块内 WY 递推。</p>
+<p><strong>SpecDiag 是可复用的评测基建。</strong>四个 think 认知类别（Recall/Trace/Plan/Pivot）和七条首拒规则的归因，把「接受率涨了」拆成「哪类 token、哪种失败模式、哪个部件贡献」——这套框架搬到任何草稿器论文的评测里都成立，比单标量 MAL 的信息量大一个量级。对盯守而言，投机解码这条线的竞争已经从「草稿器架构」卷到「记忆接口（读什么状态）＋归因评测（为什么赢）」，DSpine2 两头都占了。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2612.42290v1（2026-12-25）原文；数字引自论文摘要、图 1–10、表 1–8 及正文。上篇相关解读：<a href="https://zkk995.github.io/papers/dspine-2609.36173.html" target="_blank" rel="noopener">DSpine（2609.36173）</a>、<a href="https://zkk995.github.io/papers/dash-2612.38234.html" target="_blank" rel="noopener">DASH（2612.38234）</a>。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
