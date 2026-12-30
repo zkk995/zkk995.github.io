@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TreeGraft 论文解读：多个草稿器嫁接同一棵草稿树，何时叫大 drafter 让调度器学</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto;text-align:center}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">树形草稿</span><span class="tag">多草稿器</span><span class="tag">免训练</span><span class="tag">学习型调度</span><span class="tag">东南大学 × 蚂蚁</span>
+<h1>TreeGraft 论文解读：多个草稿器嫁接同一棵草稿树，何时叫大 drafter 让调度器学</h1>
+<p class="meta">TreeGraft: Adaptive Multi-Drafter Grafting for Tree-Based Speculative Decoding<br>东南大学 × 蚂蚁集团 · <a href="https://arxiv.org/abs/2608.26112" target="_blank" rel="noopener">arXiv:2608.26112</a> v4 2026-12-28（cs.CL）· 代码 <a href="https://github.com/fjm9933/TreeGraft" target="_blank" rel="noopener">fjm9933/TreeGraft</a></p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>树形投机解码现有方法全程只用一个 drafter，小 drafter 快但树质量差，大 drafter 树好但每个构建步都付延迟。TreeGraft 让 n-gram 小 drafter 和神经中等 drafter 共建一棵共享草稿树：中间 drafter 可以重打分历史节点、重选嫁接位置，救回被小 drafter 低估的路径；新分支<strong>非破坏地</strong>挂上树，不覆盖任何已有子树；再用离线价值系统把「这一步叫不叫中间 drafter 值不值」蒸馏成每次 0.318ms 的轻量调度器。10 组模型对、6 个基准，平均加速 1.60×，比两个单 drafter 端点中更好者平均快 15.1%、最高 26.6%；只改 proposal 树，目标模型输出分布不变。</div>
+
+<section>
+<h2>1. 背景：单 drafter 树形草稿的两难</h2>
+<p>树形投机解码（EAGLE-2 一族）把草稿组织成多候选路径的树，靠旁支绕过局部拒绝来拉长接受长度。但树的构建是分步进行的：每步从候选池里按累积路径分数选 top-W 个节点展开、每个节点挂 top-m 个子 token。现有方法<strong>所有构建步都用同一个 drafter</strong>，这就把树质量和每步成本绑死在一起：</p>
+<ul>
+<li><strong>小 drafter</strong>：每步便宜，但能力弱，树的路径覆盖差，接受长度上不去；</li>
+<li><strong>大 drafter</strong>：树质量好，但每步前向延迟高，五步下来草稿延迟吃掉收益。</li>
+</ul>
+<p>论文的切入点是一个朴素的问题：<strong>每个构建步必须用同一个 drafter 吗？</strong>如果只在质量增益最值钱的步骤请出大 drafter，就能在不付全款的前提下改善树。于是整个方法被组织成三个问题：<strong>在哪嫁接（where）、怎么嫁接（how）、何时调用（when）</strong>。</p>
+<p class="note">一个容易被忽略的现实：连最小的神经模型当小 drafter 都不便宜——LLaMA 3.2-1B 每次调用 29.1ms、Qwen3-0.6B 44.8ms，而 n-gram 查表只要 0.92ms。所以 TreeGraft 的小 drafter 用免训练 n-gram 查表（prefill 时缓存每个位置的 top-m 候选和目标模型概率，解码时按最长 n-gram 匹配取回），All Small 端点才真正「低成本」。</p>
+</section>
+
+<section>
+<h2>2. 方法：在哪嫁接、怎么嫁接</h2>
+<h3>Where：扩展嫁接位置选择</h3>
+<p>单 drafter 的标准规则是候选池只取上一步新生成的节点——因为同一个模型已经评估过更早的节点，没必要回头。但多 drafter 下这条规则会让中间 drafter「盲目信任」小 drafter 留下的分数：如果一个好节点早先被小 drafter 排低了，它就永久出局。</p>
+<p>TreeGraft 的做法是不对称的：中间 drafter 步的候选池是<strong>全树中它还没见过的所有节点</strong>（可以重打分历史边分数、重算累积路径分数、重选展开位置），小 drafter 步仍只扩展上一步的新节点、直接沿用已存的分数。这样中间 drafter 能纠正早期的树生长决策，重新打开被低估的路径。</p>
+<h3>How：非破坏性嫁接</h3>
+<p>序列版层级多草稿方法（CSD、TriForce）里，强 drafter 生成新 token 时直接<strong>覆盖</strong>父节点原有的后继。在树上这一招是灾难：中间 drafter 可能挂在已有整棵子树的历史节点上，覆盖会连同目标模型本来可能接受的分支一起扔掉。TreeGraft 把中间 drafter 的子节点<strong>追加</strong>到展开位置下面，不删任何已有节点；构建期树暂时变大，最后统一按累积路径分数贪心剪枝到验证预算 B<sub>ver</sub>=256，旧分支在剪枝前都有机会活下来。</p>
+<div class="formula">候选池规则：小 drafter 步 𝒞<sub>k</sub> = 𝒩<sub>k</sub>（上一步新节点）；中间 drafter 步 𝒞<sub>k</sub> = 𝒱(𝒯<sub>k</sub>) ∖ 𝒫<sub>k</sub>（全树减去中间 drafter 已见过的节点）</div>
+<p><strong>分布保持</strong>：以上只改送给目标模型的 proposal 树，最终输出仍走同一套树注意力验证和拒绝采样规则，无损性不受影响。</p>
+</section>
+
+<section>
+<h2>3. When：离线价值系统蒸馏在线调度器</h2>
+<p>中间 drafter 的调用价值依赖当前树状态：有的状态下一叫就能纠正劣质生长、拉长接受长度，有的状态下一叫只添延迟。这是个「监督在整条轨迹、决策在单步」的可观测性鸿沟——调不调的后果要等剩下的树建完、目标验证完才知道。TreeGraft 分三步解决：</p>
+<ul>
+<li><strong>离线轨迹枚举</strong>：6 组训练模型对 × 5 个数据集 = 30 份报告，每份枚举全部 2⁵=32 条 call/skip 轨迹（D=5 个构建步），共 960 条轨迹级记录、约 160 A100 时。每条轨迹记录接受长度 A 和延迟 t。</li>
+<li><strong>价值系统拟合</strong>：轻量 MLP 从（在线状态 z<sub>k</sub>，当前动作，未来后缀）预测 (Â, t̂)，其中在线状态含运行时上下文（prompt 长度、目标/中间模型每步耗时）、调度历史和从当前树算出的信号（10 个候选树信号里按折外打分选子集）。共 930 个规范在线状态。带上未来后缀是关键：同一个状态、同一个动作，在不同后续调度下结局不同。</li>
+<li><strong>margin 蒸馏</strong>：对每个状态，在所有未来后缀上取最优，算 call 与 skip 的吞吐差 y<sub>k</sub> = max η(call) − max η(skip)，训练一个<strong>不看未来后缀</strong>的轻量预测器 g<sub>ψ</sub>(z*) 回归这个 margin。在线只看符号：正则调中间 drafter，负则留给小 drafter。未来感知的重计算全部留在离线，线上每步只有一次轻量前向。</li>
+</ul>
+<div class="formula">y<sub>k</sub> = max<sub>后缀</sub> η(z*, call, 后缀) − max<sub>后缀</sub> η(z*, skip, 后缀)，在线动作 = 𝟙[g<sub>ψ</sub>(z*) &gt; 0]</div>
+<p class="note">为什么不直接在线查价值系统比两个动作？一是它预测绝对量，小误差会翻转排序；二是它依赖未知的未来后缀。margin 把「相对偏好＋未来感知」都吸收进离线目标，监督更稳。</p>
+</section>
+
+<section>
+<h2>4. 实验：10 模型对 × 6 基准，平均快 15.1%</h2>
+<p>设置：目标-中间模型对 10 组（Qwen3-32B 与 LLaMA 3.3-70B/3.1-8B 做目标，中间 drafter 0.6B–8B 不等），其中 4 组是离线阶段从未见过的 held-out 对；基准 6 个（GSM8K、Alpaca、NQ、HumanEval、CNN/DM，外加完全 held-out 的 MT-Bench）。全免训练，草稿器直接用现成 checkpoint。超参统一：D=5、W=8、每节点 m=8、B<sub>ver</sub>=256，2×A100、batch 1。</p>
+<table>
+<tr><th>方法</th><th>五任务平均</th><th>MT-Bench</th><th>总体平均</th></tr>
+<tr><td>All Small（全程小 drafter）</td><td>1.31×</td><td>1.34×</td><td>1.32×</td></tr>
+<tr><td>All Mid（全程中间 drafter）</td><td>1.39×</td><td>1.36×</td><td>1.39×</td></tr>
+<tr><td class="hl">TreeGraft</td><td class="hl">1.60×</td><td class="hl">1.60×</td><td class="hl">1.60×</td></tr>
+</table>
+<ul>
+<li><strong>总体</strong>：比两个端点中更强者（All Mid）平均快 15.1%，单设置最大增益 26.6%（Qwen3-32B/0.6B + Alpaca）。60 个模型对×基准设置里，46 胜 2 平 12 负，负时平均只差 1.8%。</li>
+<li><strong>泛化</strong>：4 组 held-out 模型对平均 1.48×（端点 1.32×/1.20×）；MT-Bench 上 1.60×（端点 1.34×/1.36×）。调度器学到的是跨模型对、跨任务可迁移的成本-质量权衡模式。</li>
+<li><strong>三种 regime 的调度行为</strong>：All Mid 大幅领先时（LLaMA-70B/1B，2.30× vs 1.44×），调度器高频调用、贴近 All Mid；All Small 大幅领先时（Qwen3-8B/0.6B，1.24× vs 0.85×），调度器稀疏调用、避开 All Mid 的严重减速；两端点接近时（Qwen3-32B/0.6B，1.21× vs 1.19×），调度器选择性调用，1.47× 大幅超过两个端点。<strong>能赚时赚到，赚不到时几乎不亏</strong>。</li>
+</ul>
+</section>
+
+<section>
+<h2>5. 消融：三个组件各管一段</h2>
+<p>固定中间 drafter 调度（第 1、3、5 步）下拆组件（两组模型对 × GSM8K/CNN/DM 平均）：</p>
+<table>
+<tr><th>方法</th><th>加速</th><th>平均接受长度</th></tr>
+<tr><td>CSD（序列版多草稿基线）</td><td>0.94×</td><td>0.81</td></tr>
+<tr><td>w/o 扩展位置选择（候选池限上一步）</td><td>1.35×</td><td>1.80</td></tr>
+<tr><td>w/o 非破坏嫁接（覆盖已有子节点）</td><td>1.20×</td><td>1.47</td></tr>
+<tr><td class="hl">TreeGraft（固定调度）</td><td class="hl">1.43×</td><td class="hl">2.17</td></tr>
+</table>
+<ul>
+<li><strong>树上嫁接 &gt; 序列级协作</strong>：同调度下换 CSD，接受长度从 2.17 掉到 0.81——共享树比序列覆盖能保住多得多的可接受路径。</li>
+<li><strong>扩展位置选择</strong>：去掉后加速 1.43→1.35。中间 drafter 步的候选池平均 112.54 个节点（w/o EG 的 2.38 倍），61.47% 的展开选择落在历史位置（w/o EG 为 0%）；每步选的 top-W 数量相同，收益来自位置更好而非选得更多。</li>
+<li><strong>非破坏嫁接是主要增益</strong>：去掉后加速 1.43→1.20、接受长度 2.17→1.47。覆盖确实在扔目标模型本来会接受的分支。</li>
+<li><strong>调度器再上一层</strong>：消融用的两组模型对上，学习调度把平均加速从固定调度的 1.43× 提到 1.94×（CNN/DM 上 Qwen 0.95→1.39、LLaMA 1.42→2.09）。启发式调度器（按步位、置信度、分数差、延迟调参）都打不过它；去掉运行时上下文、调度历史或树信号任一项都掉点。</li>
+</ul>
+</section>
+
+<section>
+<h2>6. 开销与局限</h2>
+<p><strong>开销</strong>：调度器每次调用 0.318ms，比 n-gram 查表（0.92ms）还低，D=5 时每轮最多 1.59ms——端到端加速来自省掉不必要的中间 drafter 调用，而不是忽略调度成本。</p>
+<div class="warn"><strong>局限（作者自述）</strong>：① 免训练意味着不替代 EAGLE 式训练草稿头，两者在树构建/调度层与草稿源层正交，组合是自然的后续方向；② n-gram 小 drafter 只是一种实例化——最小的神经模型也要 29ms+/次，但 Engram 式条件记忆查找、后缀树草稿器等更强轻量源可以套进同一框架，需要单独的成本-质量研究。</div>
+<p><strong>读后感</strong>：这篇的结构感很好——把「多 drafter 协作」从序列搬回树，三个问题（where/how/when）各对应一个可独立消融的组件；调度器部分的价值系统＋margin 蒸馏是处理「监督在轨迹级、决策在步级」这类鸿沟的干净范式，比直接在线查价值系统稳。数字上 1.60× 的绝对加速不算惊艳（树预算小、batch 1 的保守设置），但「46 胜 12 负、负时平均只差 1.8%」的自适应性质对工程落地更值钱：你不需要为每个模型对手调调度。</p>
+</section>
+
+<footer>
+解读基于 arXiv:2608.26112 v4（2026-12-28）。数字均取自论文正文与附录；加速比均相对目标模型自回归解码。代码：<a href="https://github.com/fjm9933/TreeGraft" target="_blank" rel="noopener">github.com/fjm9933/TreeGraft</a>。<br><a href="/papers/">← 返回论文列表</a>
+</footer>
+
+</div>
+</body>
+</html>
