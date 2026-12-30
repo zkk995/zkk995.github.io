@@ -1,6 +1,12 @@
 {
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "papers": [
+    {
+      "file": "papers/treegraft-2608.26112.html",
+      "title": "TreeGraft 论文解读：多个草稿器嫁接同一棵草稿树，何时叫大 drafter 让调度器学",
+      "arxiv": "2608.26112",
+      "date": "2026-12-30T15:28:31+08:00"
+    },
     {
       "file": "papers/dspine2-2612.42290.html",
       "title": "DSpine2 论文解读：混合模型的草稿器，两条记忆路都读、块内传原生 token",
