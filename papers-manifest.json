@@ -1,6 +1,24 @@
 {
-  "updated": "2026-12-30",
+  "updated": "2027-01-01",
   "papers": [
+    {
+      "file": "papers/dchord-2612.49951.html",
+      "title": "DChord 论文解读：结构化输出投机解码，schema 结构不占预测位",
+      "arxiv": "2612.49951",
+      "date": "2027-01-01T22:36:00+08:00"
+    },
+    {
+      "file": "papers/dleap-2612.49871.html",
+      "title": "DLeap 论文解读：块并行起草重构为候选召回+条件上下文检索",
+      "arxiv": "2612.49871",
+      "date": "2027-01-01T22:36:00+08:00"
+    },
+    {
+      "file": "papers/loopdive-2612.50820.html",
+      "title": "LoopDive 论文解读：验证中途看边界，草稿不浪费",
+      "arxiv": "2612.50820",
+      "date": "2027-01-01T22:36:00+08:00"
+    },
     {
       "file": "papers/treegraft-2608.26112.html",
       "title": "TreeGraft 论文解读：多个草稿器嫁接同一棵草稿树，何时叫大 drafter 让调度器学",
