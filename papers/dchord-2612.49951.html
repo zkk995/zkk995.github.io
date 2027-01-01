@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DChord 论文解读：结构化输出投机解码，schema 结构不占预测位</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">结构化生成</span><span class="tag">Agent</span>
+<h1>DChord 论文解读：结构化输出投机解码，schema 结构不占预测位</h1>
+<p class="meta">DChord: Schema-Aware Speculative Decoding for Structured Generation<br>（作者名单见原文） · <a href="https://arxiv.org/abs/2612.49951" target="_blank" rel="noopener">arXiv:2612.49951</a> v1 2026-12</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>Agent 和具身系统的结构化输出（信息抽取、工具调用、动作命令）请求高度重复，同一任务的请求共享预定义的字段名、字段顺序与序列化方式——但既有投机解码把预测位浪费在「schema 决定的结构」上。DChord 让草稿器<strong>只预测字段值与结束标记</strong>，schema 决定的结构在边界注入重建完整草稿；验证时把结构当作确定处理，并发 16 下最高 <span class="hl">3.63× over AR</span>、是最强竞争方法的 <span class="hl">1.63×</span>。</div>
+
+
+<section>
+<h2>1. 问题：结构化输出的「确定性部分」不该占预测位</h2>
+<p>结构化生成的目标输出由 schema 预先决定大部分骨架：字段名、字段顺序、序列化格式只有输入相关的字段值需要模型逐 token 预测。既有的结构化投机解码方法把整条序列当草稿来预测——<strong>那些几乎必然被接受的 schema 结构_token 照样消耗草稿预测和验证预算</strong>，这是当前方法里最容易被浪费的吞吐量。</p>
+<p>华为与南大等机构作者把问题拆成两半：草稿端如何只生成「真正不确定」的部分，验证端如何在不漏检的前提下跳过对确定结构的验证。</p>
+</section>
+
+<section>
+<h2>2. 方法：PairDraft 起草 + PairCut 验证</h2>
+<ul>
+<li><strong>PairDraft（起草）</strong>：一个 pair 状态机（PSM）跟踪当前解码位置，配合解码状态编码器（DSE）判断「现在该草什么」——只在字段值与结束标记上做预测；schema 决定的键在边界处注入，重建出完整的草稿文本。草稿器因此不必为结构付费。</li>
+<li><strong>PairCut（验证裁剪）</strong>：对扩展草稿按「pair」为单位做验证裁剪——schema 决定的结构在验证决策里视为必然接受，验证只盯住字段值与边界；注入键的置信度记为 1。这样接受长度变大，目标模型的额外延迟可以忽略。</li>
+</ul>
+<div class="formula">核心不变量：草稿 = schema 骨架（注入）+ 字段值与结束标记（草稿器预测）；验证 = 只对预测部分逐 token 核对。</div>
+</section>
+
+<section>
+<h2>3. 实验：并发 16 下 3.63×，分布保真有证明</h2>
+<p>在 Qwen3.5-4B、Qwen3.6-35B-A3B、Gemma4-12B 三个模型上，四个 schema 决定的任务（CelebA、KAGL、CUB、ASAP）交叉验证，对比自回归解码与四种近期投机解码方法，并发 16  serving：</p>
+<table>
+<tr><th>指标（并发 16）</th><th>结果</th></tr>
+<tr><td>vs 自回归（AR）吞吐加速</td><td class="hl">最高 3.63×</td></tr>
+<tr><td>vs 最强竞争投机方法</td><td class="hl">最高 1.63×</td></tr>
+</table>
+<p>论文还在附录 A.8 给出了<strong>输出分布保真性的形式化证明</strong>——这是结构化投机解码最容易被质疑的点：跳过结构验证、只验字段值，会不会让输出偏离 schema 约束？DChord 的回答是有证明的「不会」。</p>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>「确定性骨架不占预测位」是结构化场景的通解思路</strong>：凡是输出格式固定、只有内容字段随输入变化的任务（JSON 抽取、工具调用、命令生成），这套 PairDraft/PairCut 框架都可以直接套。4B 到 35B-A3B 全密度覆盖说明收益不依赖模型规模。</li>
+<li><strong>对 Agent 基础设施是即插即用的加速</strong>：Agent 调用工具的场景天然高并发、格式固定，PairCut 的「结构视为必然接受」把验证预算全部省给真正不确定的字段值，吞吐提升的机制清晰、可解释。</li>
+<li><strong>边界要说清</strong>：收益建立在 schema 已知且稳定的前提上——字段集合变化频繁、schema 漂移的场景，pair 状态机的重建成本会上升；四种评测任务都是格式固定的封闭集合，开放域结构化输出的泛化还需要更多证据。分布保真证明在附录，正文实验只覆盖了四种任务形态。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.49951v1 原文；数据引自论文摘要与实验部分，分布保真证明见附录 A.8。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

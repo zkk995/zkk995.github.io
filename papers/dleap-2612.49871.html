@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DLeap 论文解读：块并行起草重构为候选召回+条件上下文检索</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">并行起草</span><span class="tag">高并发服务</span>
+<h1>DLeap 论文解读：块并行起草重构为候选召回+条件上下文检索</h1>
+<p class="meta">DLeap: Block-Parallel Drafting as Candidate Recall and Conditional Context Retrieval<br>（作者名单见原文） · <a href="https://arxiv.org/abs/2612.49871" target="_blank" rel="noopener">arXiv:2612.49871</a> v1 2026-12 · 代码 <a href="https://github.com/LAMDA-effML/DLeap" target="_blank" rel="noopener">LAMDA-effML/DLeap</a></p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>投机解码长期陷在「块并行起草牺牲因果、严格因果起草牺牲并行」的拉扯里。DLeap 把块并行起草<strong>重构为「候选召回 + 条件上下文检索」</strong>：回忆骨干一遍产出候选池，条件细化层（CRL）并行查询缓存 KV 对 top-Ka 前驱重打分，轻量表遍历选序——单趟并行与强因果兼得。Qwen3-8B 单请求最高 <span class="hl">7.44×</span>、均值 5.04×；高并发 c=96 下动态验证再提速 22%–25%。</div>
+
+
+<section>
+<h2>1. 问题：并行与因果的张力没有现成的解</h2>
+<p>自回归草稿器每步依赖前面的 token，因果强但串行慢；块并行草稿器一次前向产出整块，速度快但块内位置只能各自独立预测，接受率沿块衰减很快。前期设计要么牺牲并行速度换强因果，要么放松依赖换速度——两头都想要，一直没两头兼得。</p>
+<p>DLeap 的切入点是换一个视角：<strong>块并行起草不是「逐位置独立猜」，而是「先召回候选、再按条件重排」</strong>——块里真正可能被目标模型接受的token，本来就来自一个紧凑的候选集合。</p>
+</section>
+
+<section>
+<h2>2. 方法：召回 → 并行重打分 → 遍历选序</h2>
+<ul>
+<li><strong>候选召回</strong>：一次并行的骨干前向覆盖所有位置，每个位置产出 top-K 候选池——「大部分目标 token 已经在池子里了」。</li>
+<li><strong>条件上下文检索（CRL）</strong>：对 top-Ka 前驱并行查询缓存 KV，重打分每个候选——让「条件化」在并行计算里发生，而不是串行发生。</li>
+<li><strong>轻量表遍历选序</strong>：按重打分结果确定起草顺序，块内结构一次查表完成。</li>
+<li><strong>Null Candidate 探针</strong>：用探针校准动态验证，高并发下截断低接受率草稿后缀，避免目标算力被大概率不接受的草稿浪费。</li>
+<li><strong>Role-Aligned Loss</strong>：草稿器从头联合训练——骨干侧优先候选召回能力，CRL 侧优先条件准确率，两部分的监督信号各司其职。</li>
+</ul>
+</section>
+
+<section>
+<h2>3. 实验：单请求 7.44×，吞吐 8049.6 tok/s</h2>
+<ul>
+<li><strong>Qwen3-8B（单请求）</strong>：最高 7.44×（HumanEval），平均 5.04×——这是单请求最激进的数字。</li>
+<li><strong>Qwen3.8-27B</strong>：2.67× 平均加速，大模型上收益依然稳定。</li>
+<li><strong>高并发 c=96</strong>：动态验证 + Null Candidate 探针带来 22%–25% 的平均加速提升——并发越高，动态验证的价值越大。</li>
+<li><strong>Step-3.7-Flash（196B MoE）</strong>：8×H200、TP8 配置下实测吞吐 <span class="hl">8049.6 tok/s</span>，覆盖密集模型到 196B 的 MoE 目标。</li>
+</ul>
+<p class="note">论文同时报告了与既有并行草稿器和模型内建草稿器的对比，DLeap 在两者之上均取得领先；代码与权重在 GitHub 的 LAMDA-effML/DLeap 仓库。</p>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>「候选召回+条件检索」是把并行和因果重新拼接的最干净解法</strong>：并行负责覆盖（召回），条件化负责质量（重打分），两部分各用并行计算做各自擅长的事——这个分工比任何单一机制都更接近投机解码的本质。</li>
+<li><strong>高并发收益是工程上最值钱的部分</strong>：c=96 下再提速 22%–25%，说明动态验证不是摆设——在线服务里草稿接受率随并发塌落，这套探针校准恰好对症。未来多租户共享引擎的场景，这是最直接的受益点。</li>
+<li><strong>边界要说清</strong>：8049.6 tok/s 是特定配置（8×H200、TP8、Step-3.7-Flash）下的实测，换硬件或换模型需重新测；候选池大小与 top-Ka 的取法在不同任务上的稳健性，文章主要覆盖通用解码任务，代码级细节（CRL 并行查询的缓存命中率）要以实际部署为准。单请求 7.44× 是峰值而非均值，混合工作负载下预期要按表读。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.49871v1 原文；数据引自论文摘要与实验部分。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>

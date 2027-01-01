@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LoopDive 论文解读：验证中途看边界，草稿不浪费</title>
+<style>
+:root{--bg:#f6f7f9;--ink:#1c2330;--muted:#5b6472;--line:#dde3ea;--blue:#2563a8;--bluebg:#eaf1f8;--green:#2f7d5d;--greenbg:#e8f4ee;--orange:#b05e1e;--orangebg:#f9efe3;--card:#ffffff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
+.wrap{max-width:960px;margin:0 auto;padding:28px 20px 64px}
+header.hero{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:26px 26px 20px;margin-bottom:22px}
+.tag{display:inline-block;font-size:12.5px;color:var(--blue);background:var(--bluebg);border-radius:6px;padding:2px 10px;margin:0 6px 8px 0}
+h1{font-size:25px;line-height:1.4;margin:6px 0 10px}
+.meta{color:var(--muted);font-size:14px;margin-top:6px}
+.oneline{background:linear-gradient(90deg,var(--bluebg),var(--greenbg));border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:22px 0;font-size:16.5px}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px 26px;margin:18px 0}
+h2{font-size:20px;margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid var(--bluebg)}
+h3{font-size:16.5px;margin:20px 0 6px;color:var(--blue)}
+p{margin:10px 0}
+ul{padding-left:22px;margin:10px 0}
+li{margin:6px 0}
+.formula{background:#f2f5f9;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0;font-size:14.5px;overflow-x:auto}
+math{overflow-x:auto}
+.note{font-size:13.5px;color:var(--muted);margin:4px 0 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:right}
+th{background:var(--bluebg);color:var(--ink)}
+td:first-child,th:first-child{text-align:left}
+.hl{background:var(--greenbg);font-weight:600}
+.warn{background:var(--orangebg);border:1px solid #ecd5bd;border-radius:10px;padding:12px 16px;margin:12px 0}
+footer{color:var(--muted);font-size:13.5px;margin-top:24px;line-height:1.7}
+a{color:var(--blue)}
+@media(max-width:600px){.wrap{padding:18px 12px 48px}section{padding:18px 16px}h1{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+<span class="tag">投机解码</span><span class="tag">循环模型</span><span class="tag">理论分析</span>
+<h1>LoopDive 论文解读：验证中途看边界，草稿不浪费</h1>
+<p class="meta">LoopDive: Boundary-aware Speculative Decoding for Looped Language Models<br>（作者名单见原文） · <a href="https://arxiv.org/abs/2612.50820" target="_blank" rel="noopener">arXiv:2612.50820</a> v1 2026-12</p>
+</header>
+
+<div class="oneline"><strong>一句话：</strong>循环语言模型复用同一层堆叠，投机解码器可以「验证这一块的同时起草下一块」；但接受边界难预测、容易猜错废草稿。LoopDive 的解法是<strong>在验证中段提前预览边界，剩下的调用继续起草</strong>——边界难预测但容易保留，猜错也不浪费。已验证的 Huginn 评测里，几何均值加速从 LoopMax 的 7.32× 提到 <span class="hl">8.80×</span>。</div>
+
+
+<section>
+<h2>1. 问题：循环模型的投机解码，边界是双难选择</h2>
+<p>循环语言模型（looped models）跨深度复用同一层，层数可以远超常规 Transformer，验证一段草稿时「下一块」和「再下一块」共用同一条计算路径。投机解码器天然想在验证这一块的同时起草下一块——但这里有个张力：<strong>接受边界（verifier 在哪一轮停止接受、切换回精确解码）难预测，而起草恰恰要提前知道边界在哪</strong>。</p>
+<p>两个极端都不划算：猜早边界，草稿后半段是废草稿，验证照样要付目标模型成本；猜晚边界，等边界确定后再起草，留给草稿器的准备时间不足、接受率掉下来。既有方法（LoopMax 等）在这个边界上做的是静态折中。</p>
+</section>
+
+<section>
+<h2>2. 方法：中段预览 + 采样保留边界</h2>
+<p>LoopDive 的核心观察是一个看似矛盾的工程事实：<strong>边界难预测，但一旦出现就容易保留</strong>——很多边界在概率上彼此差别很小，采样时保留它们的代价很低。基于它，流程拆开两步：</p>
+<ul>
+<li><strong>中段预览（preview）</strong>：在验证阶段的中途就评估接受边界，之后剩余的验证调用照常起草，草稿准备与验证并行推进，边界错配不再整段废草稿。</li>
+<li><strong>采样时保留边界</strong>：草稿器采样出的边界，只要其概率高于一个保留用的均匀高度（retained uniform height）就保留——从而在连续多次验证检查之间最大化「验证—起草」链条的不间断衔接，同时保持精确的自回归采样分布。</li>
+</ul>
+<div class="formula">采样保留判据：<strong>保留边界 ⟺ p<sub>采样</sub>(边界) &gt; 保留均匀高度 h</strong></div>
+<p>理论部分给出的保留判据是：采样时只要采样边界的概率超过保留均匀高度就保留——这也是让连续多次验证检查之间接受衔接最大化的选择。</p>
+</section>
+
+<section>
+<h2>3. 实验：Huginn 上几何均值 7.32× → 8.80×</h2>
+<p>在 Huginn 评测上，<strong>草稿权重与运行时完全相同</strong>，唯一变量是把 LoopMax 的静态边界换成 LoopDive 的预览+保留机制：</p>
+<table>
+<tr><th>方法</th><th>几何均值加速（相对自回归）</th></tr>
+<tr><td>LoopMax（对照）</td><td>7.32×</td></tr>
+<tr><td class="hl">LoopDive（本文）</td><td class="hl">8.80×</td></tr>
+</table>
+<p class="note">21 页正文、5 图 20 表，cs.CL，v1 发布于 2026-12-31。</p>
+</section>
+
+<section>
+<h2>4. 我的看法</h2>
+<ul>
+<li><strong>「边界难预测但易保留」是值得记住的一条工程原则</strong>：投机解码里最贵的浪费不是算得多，而是算了没被用到的部分。中段预览把「猜错」变成「保留」，本质是用概率阈值把边界的不确定性消化在采样阶段，而不是赌在静态折中上。</li>
+<li><strong>对循环模型部署是直接利好</strong>：循环层数多、单层成本低，验证与起草的时间差天然大，正好是预览机制的收益区。Huginn 是已验证评测，具体业务接入前仍要按自己的接受分布复核边界参数。</li>
+<li><strong>边界要说清</strong>：采样保留依赖草稿器输出边界的概率可被目标模型接受分布近似校准，分布失配场景（不同风格文本混部）下保留阈值需要重校准；文章主要覆盖循环语言模型的通用设定，特化结构（如 MoE 路由变化）不在展开范围。</li>
+</ul>
+</section>
+
+
+<footer>
+解读基于 arXiv:2612.50820v1 原文；数据引自论文摘要与实验部分。页面由灵光整理，<a href="https://zkk995.github.io/papers/" target="_blank" rel="noopener">返回论文列表</a>。
+</footer>
+
+</div>
+</body>
+</html>
